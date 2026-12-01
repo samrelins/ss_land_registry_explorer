@@ -1,0 +1,5 @@
+/* marimo caps each cell output at 610px and scrolls; let tall plots take the space they need */
+.marimo-cell .output-area {
+  max-height: none !important;
+  overflow: visible !important;
+}

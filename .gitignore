@@ -1,0 +1,26 @@
+# Data: raw downloads and processed lookups (GBs; rebuilt by the notebook)
+data/
+
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+.ruff_cache/
+.pytest_cache/
+.mypy_cache/
+
+# marimo session state (cached cell outputs)
+__marimo__/
+
+# Secrets: the EPC API token lives in .env
+.env
+.env.*
+
+# Local backups of the notebook
+*.backup.py
+
+# OS / editors
+.DS_Store
+.vscode/
+.idea/
+*.swp

@@ -1,0 +1,24 @@
+[project]
+name = "property-prices"
+version = "0.1.0"
+description = "Marimo notebook: England & Wales house sales from HM Land Registry, located via EPC and OS data"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "duckdb>=2.0.1",
+    "geopandas>=1.2.0",
+    "httpx>=0.28.1",
+    "lonboard>=0.17.0",
+    "marimo>=0.25.2",
+    "numpy>=2.5.5",
+    "pandas>=3.1.1",
+    "polars>=2.1.0",
+    "pyarrow>=26.0.1",
+    "pyproj>=3.8.0",
+    "python-dotenv>=1.2.4",
+    "shapely>=2.2.0",
+]
+
+[tool.marimo.runtime]
+# Run the notebook automatically when it is opened (otherwise cells wait for a click).
+auto_instantiate = true
