@@ -34,6 +34,7 @@ with app.setup(hide_code=True):
     PPD_DIR = RAW / "price_paid"  # HMLR yearly sales CSVs
     CODEPOINT_DIR = RAW / "code_point_open"  # OS postcode centres
     OS_UPRN_DIR = RAW / "os_open_uprn"  # OS UPRN coordinates (zip)
+    HPI_DIR = RAW / "uk_hpi"  # UK House Price Index full file (monthly CSV)
     PROCESSED = ROOT / "data" / "processed"  # compact files derived from the raw ones
     EPC_LOOKUP = PROCESSED / "epc_lookup.parquet"  # EPC postcode, address lines, UPRN, floor area
     OS_UPRN_PARQUET = PROCESSED / "os_open_uprn.parquet"  # UPRN -> easting, northing
@@ -42,6 +43,10 @@ with app.setup(hide_code=True):
 
     # HM Land Registry publishes one CSV per year (no header row).
     PPD_URL = "https://price-paid-data.publicdata.landregistry.gov.uk/pp-{year}.csv"
+    # The UK House Price Index "full file": one CSV per monthly release, named after its latest month (YYYY-MM).
+    HPI_URL = ("https://publicdata.landregistry.gov.uk/market-trend-data/house-price-index-data/"
+               "UK-HPI-full-file-{month}.csv")
+    HPI_EW = "K04000001"  # the England & Wales series, the last-resort fallback
     # Ordnance Survey download API: metadata (incl. md5) and the file itself, for each product.
     CODEPOINT_META_URL = "https://api.os.uk/downloads/v1/products/CodePointOpen/downloads"
     CODEPOINT_FILE_URL = CODEPOINT_META_URL + "?area=GB&format=CSV&redirect"
@@ -107,30 +112,42 @@ def _():
 
 
 @app.cell(hide_code=True)
-def _(load_postcodes, prepare_lookups):
-    # The location lookups: downloaded and built once, then reused. They don't depend on the years.
+def _(fetch_hpi, load_postcodes, prepare_lookups):
+    # The location lookups and the price index: downloaded and built once, then reused. They don't depend on
+    # the years.
     lookups = prepare_lookups()
     postcodes = load_postcodes(lookups["codepoint"])
-    return lookups, postcodes
+    hpi_file = fetch_hpi()
+    return hpi_file, lookups, postcodes
 
 
 @app.cell(hide_code=True)
-def _(TOKEN_HELP, fetch_price_paid, lookups, years):
+def _(TOKEN_HELP, fetch_price_paid, hpi_file, lookups, postcodes, years):
     con = load_sales(fetch_price_paid(*years.value))
+    ref_month = load_hpi(con, hpi_file)
+    adjust_prices(con, postcodes, ref_month)
+    ref_label = ref_month.strftime("%b %Y")  # e.g. "Sep 2026": the month prices are adjusted to
+
     _by_year = con.sql(
-        "SELECT year(date), count(*), median(price) FROM ppd GROUP BY 1 ORDER BY 1"
+        "SELECT year(date), count(*), median(price), median(adj_price) FROM ppd GROUP BY 1 ORDER BY 1"
     ).fetchall()
-    _total = sum(_n for _, _n, _ in _by_year)
-    _years_md = "\n".join(f"  - {_y}: {_n:,} sales, median £{_m:,.0f}" for _y, _n, _m in _by_year)
+    _total = sum(_r[1] for _r in _by_year)
+    _years_md = "\n".join(
+        f"  - {_y}: {_n:,} sales, median £{_m:,.0f} (£{_a:,.0f} at {ref_label} prices)"
+        for _y, _n, _m, _a in _by_year
+    )
+    _series = dict(con.sql("SELECT hpi_series, count(*) FROM ppd GROUP BY 1").fetchall())
     _parts = [mo.md(
         f"- **{_total:,} sales loaded** (those with a postcode):\n{_years_md}\n"
+        f"- Prices adjusted to **{ref_label}**, the latest month of the UK House Price Index. "
+        f"{hpi_coverage(_series)}\n"
         f"- Postcode-level locations ready (OS Code-Point Open).\n"
         f"- {lookups['message']}"
     )]
     if not lookups["exact"]:
         _parts.append(mo.accordion({"How to set up exact locations (EPC API token)": TOKEN_HELP}))
     mo.callout(mo.vstack(_parts), kind="success" if lookups["exact"] else "warn")
-    return (con,)
+    return con, ref_label
 
 
 @app.cell(hide_code=True)
@@ -142,8 +159,9 @@ def _():
     # 1. House sales on a map
 
     **What this does.** Puts one pin on the map for every property sold in the years you loaded, coloured by what
-    it last sold for. Hover over a pin to see its address, latest price and year, sale history, property type,
-    tenure, floor area, and how precisely it is located.
+    it last sold for. Hover over a pin to see its address, latest price and year, that price adjusted to today's
+    prices with the UK House Price Index, sale history, property type, tenure, floor area, and how precisely it is
+    located.
 
     **How it works.**
     """),
@@ -188,13 +206,20 @@ def _():
     - **Use exact locations**: match addresses to EPCs as described above. Untick to use postcode centres only.
     - **Spread pins that share a location**: properties on the same spot (a whole postcode centre, or the flats
       in one building) are fanned out a few metres so each keeps its own pin. Untick to see them stacked.
+    - **Colour by**: what the pin colour shows, from the latest sale:
+      - *price at today's prices* (the default): adjusted to the latest month of the UK House Price Index, so a
+        2015 sale and a 2025 sale are compared like for like (see *Adjusting prices to today* in the Reference);
+      - *price as paid*;
+      - *£/m² at today's prices* and *£/m² as paid*: the price divided by the floor area on the property's EPC.
+        This compares homes of different sizes, but only properties matched to an EPC have a floor area, so
+        the rest are drawn grey.
 
     On the map: **⌘ + scroll** (Ctrl + scroll on Windows, or pinch) to zoom, **drag** to pan. Colour is
-    the latest sale price on a log scale (so a £2M house doesn't wash out everything else), stretched over the
+    the chosen price on a log scale (so a £2M house doesn't wash out everything else), stretched over the
     2nd to 98th percentile of the pins shown.
 
     > **Heads-up on size:** the address matching runs over *every* sale in your selection, not just the pins
-    > drawn. A single district is near-instant; `(ALL ENGLAND & WALES)` for 2023–25 takes about 45 s and 8 GB of
+    > drawn. A single district is near-instant; `(ALL ENGLAND & WALES)` for 2023–25 takes about 45 s and 9 GB of
     > memory, and more years need proportionally more.
     """),
         mo.accordion({
@@ -217,7 +242,7 @@ def _():
 
 
 @app.cell(hide_code=True)
-def _(con, lookups):
+def _(con, lookups, ref_label):
     _districts = [r[0] for r in con.execute(
         "SELECT DISTINCT district FROM ppd WHERE district <> '' ORDER BY 1"
     ).fetchall()]
@@ -238,6 +263,15 @@ def _(con, lookups):
         label="Use exact locations (EPC → UPRN match)",
     )
     spread = mo.ui.checkbox(value=True, label="Spread pins that share a location")
+    colour_by = mo.ui.dropdown(
+        options={  # label -> column of `properties`
+            f"Price at today's prices ({ref_label})": "latest_adj_price",
+            "Price as paid": "latest_price",
+            f"£/m² at today's prices ({ref_label})": "adj_price_m2",
+            "£/m² as paid": "price_m2",
+        },
+        value=f"Price at today's prices ({ref_label})", label="Colour by",
+    )
     max_pins = mo.ui.slider(
         start=10_000, stop=1_000_000, step=10_000, value=200_000,
         label="Maximum pins", show_value=True, debounce=True,
@@ -245,9 +279,10 @@ def _(con, lookups):
     mo.vstack([
         district, ptypes,
         mo.hstack([include_b, use_exact, spread], justify="start"),
+        colour_by,
         max_pins,
     ])
-    return district, include_b, max_pins, ptypes, spread, use_exact
+    return colour_by, district, include_b, max_pins, ptypes, spread, use_exact
 
 
 @app.cell(hide_code=True)
@@ -271,11 +306,20 @@ def _(
 
 
 @app.cell(hide_code=True)
-def _(match_stats, max_pins, postcodes, price_map, props, spread):
+def _(
+    colour_by,
+    match_stats,
+    max_pins,
+    postcodes,
+    price_map,
+    props,
+    ref_label,
+    spread,
+):
     _sampled = props.height > max_pins.value
     _drawn = props.sample(max_pins.value, seed=0) if _sampled else props
     _located, _n = locate(_drawn, postcodes, spread=spread.value)
-    _legend, _map = price_map(_located)
+    _legend, _map = price_map(_located, ref_label, colour_by=colour_by.value, colour_label=colour_by.selected_key)
 
     # Headline numbers, all as shares of the pins on the map. "Matched to an EPC" and "exact location" are the
     # same set: a property is exact exactly when its sale address matched an EPC (and OS could place the UPRN).
@@ -290,7 +334,47 @@ def _(match_stats, max_pins, postcodes, price_map, props, spread):
         mo.stat(f"{_n['postcode'] / _pins:.1%}", label="Postcode-level location",
                 caption=f"{_n['none'] / max(_drawn.height, 1):.1%} more had no location (not shown)" if _n["none"] else None),
     ], justify="start", gap=2)
-    mo.vstack([_stats, _legend, _map])
+
+    # Price-index coverage: nearly always ~100% local authority + property type, so only speak up when it isn't
+    # (e.g. the Isles of Scilly, the City of London's houses, or property type O switched on).
+    _series = dict(_located.group_by("hpi_series").len().iter_rows()) if _located.height else {}
+    _precise = _series.get("LA · type", 0) / max(_located.height, 1)
+    _hpi_note = (
+        mo.callout(mo.md(f"**Adjusted prices on this map are less local than usual.** Of the pins shown, "
+                         f"{hpi_coverage(_series)}"), kind="warn")
+        if _located.height and _precise < 0.99 else None
+    )
+    mo.vstack([_stats, _hpi_note, _legend, _map])
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.callout(mo.md(r"""
+    ### ⚠️ Known problem with this view: sales are not a fair sample of the housing stock
+
+    *Recorded 1 Dec 2026. An open issue, still being worked through; later sections will build on it.*
+
+    **What we noticed.** Wakefield (an area we know well) is the smell test. New-build estates stand out as dense
+    clusters of pins. The older housing right next to them, often more deprived and covering a similar number of
+    homes, has only a scattering of pins. The map shows where houses **sold**, not where houses **are**.
+
+    **Why it happens.**
+
+    - **Turnover differs by type of housing.** Every new-build sells at least once (its first sale), and new
+      estates resell often in their first 5–10 years. Older terraces, ex-council stock and homes owned by the same
+      people for a long time sell rarely.
+    - **Some homes never sell.** Social-rent homes have no market price, so they're missing from this data, and
+      they're concentrated in the more deprived areas.
+    - **Anything averaged over these pins is weighted by sales, not by homes.** A naive per-area average or median
+      would over-weight new builds. Where a popular estate sits beside older, poorer stock, the result looks like one
+      fairly valuable area with a few cheap outliers, rather than two neighbourhoods of similar size with very
+      different values. That understates exactly the local price gaps we care about.
+    - **Big areas make it worse.** LSOAs (about 650 households) often straddle both sides of an estate boundary.
+
+    **So:** use this map to look at individual sales, **not** to estimate the typical value of an area or the gaps
+    between areas.
+    """), kind="warn")
     return
 
 
@@ -307,10 +391,11 @@ def _():
     | Part | Main functions | Used by |
     |---|---|---|
     | Data sources | (why these datasets) | everything |
-    | Paths, downloads and caching | `download`, `md5sum`, `fetch_os_product`, `fetch_price_paid` | Load the data |
+    | Paths, downloads and caching | `download`, `md5sum`, `fetch_os_product`, `fetch_price_paid`, `fetch_hpi` | Load the data |
     | EPC lookup | `build_epc_lookup`, `condense_csv` (the columns kept), `read_epc_token` | Load the data |
     | OS lookups | `ensure_os_uprn`, `load_postcodes`, `prepare_lookups` | Load the data |
     | Loading the sales | `load_sales` | Load the data, §1 |
+    | Adjusting prices to today | `load_hpi`, `adjust_prices` | Load the data, §1 |
     | Address matching | `selection_filter`, `match_uprns` | §1 |
     | One row per property | `properties` | §1 |
     | Coordinates and spreading | `locate` | §1 |
@@ -335,6 +420,14 @@ def _():
     | **OS Code-Point Open** | ❌ | ✅ a coordinate for every *postcode* (centre of its delivery points), free, no login | **Fallback** for sales we can't match to a UPRN |
     | Rightmove / Zoopla / OnTheMarket | asking prices + sold prices | ✅ | Not open data; scraping breaches their terms |
 
+    To compare sales from different years, prices are also adjusted to today with a house price index:
+
+    | Candidate index | Local detail | Verdict |
+    |---|---|---|
+    | **UK House Price Index** (HMLR with ONS) | every local authority × property type (detached, semi, terraced, flat), monthly since 1995 | **Use this.** Built from these same Price Paid sales (mix-adjusted, so like-for-like homes), Open Government Licence, one ~35 MB CSV per monthly release. About two months behind today. |
+    | Nationwide / Halifax indices | regions only | Built from each lender's own mortgage approvals, not all sales; too coarse |
+    | Our own index from the sales loaded | as fine as we like | Possible later, but noisy in small areas and would need its own repeat-sales or hedonic model; the UK HPI already does this properly |
+
     ```
     Price Paid sale ──(address match)──▶ EPC certificate ──▶ UPRN ──▶ OS Open UPRN ──▶ exact location
           │
@@ -358,6 +451,10 @@ def _():
     - `fetch_os_product` gets an Ordnance Survey product (Code-Point Open, OS Open UPRN). The OS API publishes
       an md5 checksum, so a cached copy that doesn't match OS's current release is replaced, and every download
       is verified.
+    - `fetch_hpi` gets the latest **UK House Price Index full file** (~35 MB CSV). HMLR publishes a new one each
+      month, named after the latest month it covers (`UK-HPI-full-file-2026-09.csv`), so it looks for this month's
+      name and works backwards to the newest that exists. It checks at most once a week, keeps only the newest
+      release, and falls back to the cached copy if it can't get online.
     """)
     return
 
@@ -411,7 +508,40 @@ def _():
         assert md5sum(dest) == meta["md5"], f"{label} checksum mismatch"
         return dest
 
-    return fetch_os_product, fetch_price_paid
+
+    def fetch_hpi(check_every_days=7, months_back=6):
+        """The latest UK HPI full file (a local CSV path), downloading a newer release when there is one.
+
+        The file is named after its latest month and there is no fixed "latest" link, so we try this month's
+        name and then each earlier month in turn. At most once every `check_every_days`; if the check fails
+        (offline, site down) the cached copy is used."""
+        HPI_DIR.mkdir(parents=True, exist_ok=True)
+        cached = sorted(HPI_DIR.glob("UK-HPI-full-file-*.csv"))  # YYYY-MM names sort in date order
+        newest = cached[-1] if cached else None
+        if newest and (time.time() - newest.stat().st_mtime) / 86400 <= check_every_days:
+            return newest
+        today = date.today()
+        try:
+            for k in range(months_back + 1):
+                y, m = divmod(today.year * 12 + today.month - 1 - k, 12)
+                name = f"UK-HPI-full-file-{y}-{m + 1:02d}.csv"
+                if newest and name <= newest.name:
+                    break  # nothing newer than what we have
+                url = HPI_URL.format(month=f"{y}-{m + 1:02d}")
+                if httpx.head(url, follow_redirects=True, timeout=30).status_code == 200:
+                    path = download(url, HPI_DIR / name, f"UK House Price Index ({y}-{m + 1:02d})")
+                    for old in cached:
+                        old.unlink()  # keep only the latest release (each one revises recent months)
+                    return path
+        except httpx.HTTPError:
+            if newest is None:
+                raise
+        if newest is None:
+            raise RuntimeError(f"No UK HPI full file found for the last {months_back} months at {HPI_URL}")
+        newest.touch()  # checked: still the latest, so don't check again for a while
+        return newest
+
+    return fetch_hpi, fetch_os_product, fetch_price_paid
 
 
 @app.cell(hide_code=True)
@@ -428,10 +558,11 @@ def _():
 
     1. asks the EPC API for the bulk file (this is what the token is for) and downloads **only the
        `certificates` part (~5 GB)**, one year at a time, never storing the zip;
-    2. unpacks each year and `condense_csv` keeps just **postcode, address lines, UPRN and floor area** (the
-       latest certificate's), throwing the rest away;
-    3. merges the years into `data/processed/epc_lookup.parquet`, a few hundred MB instead of ~98 GB, and deletes
-       everything else.
+    2. unpacks each year and `condense_csv` keeps just **postcode, address lines, UPRN, floor area and
+       lodgement date** of every certificate, throwing the rest away. Every certificate, not just the latest,
+       so that each sale can use the floor area from its own time (see *One row per property*);
+    3. merges the years into `data/processed/epc_lookup.parquet`, sorted by postcode, a few hundred MB instead of
+       ~98 GB, and deletes everything else.
 
     It takes a few minutes (mostly download time) and is never repeated. While it runs, the only files on disk are
     in **`data/tmp/epc_build/`**: at most one year's CSV (≤ 2 GB) plus the small finished yearly files. The folder
@@ -444,7 +575,9 @@ def _():
     after ~30 seconds, so a fresh one is requested whenever the current one is getting old.
 
     **To keep more EPC columns** (rooms, age band, …), add them to `condense_csv` and to the merge in
-    `build_epc_lookup`, then delete `data/processed/epc_lookup.parquet` to rebuild it.
+    `build_epc_lookup`, then delete `data/processed/epc_lookup.parquet` to rebuild it. (A lookup built before
+    December 2026 kept only each address's latest certificate; it still works, but every sale then gets the
+    latest floor area. Delete it to rebuild with every certificate.)
 
     The token setup, which the *Load the data* box also shows when the lookup is missing:
     """)
@@ -566,14 +699,13 @@ def _():
 
 
     def condense_csv(csv_path, part_path):
-        """One year of certificates -> Parquet with just the columns we keep (one row per
-        distinct address + UPRN, carrying the latest floor area and lodgement date)."""
+        """One year of certificates -> Parquet with just the columns we keep: one row per certificate
+        (address, UPRN, floor area, lodgement date), so each sale can use the certificate from its own time."""
         duckdb.connect().execute(
             f"""
             COPY (
-                SELECT postcode, address1, address2, address3, uprn,
-                       arg_max(floor_area, lodged) FILTER (WHERE floor_area > 0) AS floor_area,
-                       max(lodged) AS lodged
+                SELECT DISTINCT postcode, address1, address2, address3, uprn,
+                       CASE WHEN floor_area > 0 THEN floor_area END AS floor_area, lodged
                 FROM (
                     SELECT upper(trim(coalesce(postcode, '')))  AS postcode,
                            trim(coalesce(address1, ''))         AS address1,
@@ -586,7 +718,6 @@ def _():
                                   quote = '"', escape = '"')
                 )
                 WHERE uprn IS NOT NULL AND postcode <> ''
-                GROUP BY postcode, address1, address2, address3, uprn
             ) TO '{part_path}' (FORMAT parquet, COMPRESSION zstd)
             """
         )
@@ -601,8 +732,9 @@ def _():
         ).strip()
 
 
-    def build_epc_lookup(token):
-        """The one-off build of EPC_LOOKUP (see above). Returns None on success, else a message saying what went wrong."""
+    def build_epc_lookup(token, dest=EPC_LOOKUP):
+        """The one-off build of the EPC lookup (see above) into `dest`. Returns None on success, else a message
+        saying what went wrong."""
         parts = EPC_WORK / "parts"
         try:
             names = [n for n, _ in epc_certificate_members(token)]
@@ -629,21 +761,20 @@ def _():
                             csv.unlink(missing_ok=True)
                             tmp_part.unlink(missing_ok=True)
                     bar.update(subtitle=name)
-            # Merge the yearly files: one row per distinct address + UPRN, latest floor area wins.
-            EPC_LOOKUP.parent.mkdir(parents=True, exist_ok=True)
-            tmp = EPC_LOOKUP.with_suffix(".parquet.part")
+            # Merge the yearly files: one row per certificate, sorted by postcode so that reading a few
+            # postcodes' certificates only touches part of the file.
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dest.with_suffix(".parquet.part")
             duckdb.connect().execute(
                 f"""
                 COPY (
-                    SELECT postcode, address1, address2, address3, uprn,
-                           arg_max(floor_area, lodged) FILTER (WHERE floor_area IS NOT NULL) AS floor_area,
-                           max(lodged) AS lodged
+                    SELECT DISTINCT postcode, address1, address2, address3, uprn, floor_area, lodged
                     FROM read_parquet('{parts}/*.parquet')
-                    GROUP BY postcode, address1, address2, address3, uprn
+                    ORDER BY postcode, uprn, lodged
                 ) TO '{tmp}' (FORMAT parquet, COMPRESSION zstd)
                 """
             )
-            tmp.replace(EPC_LOOKUP)
+            tmp.replace(dest)
             shutil.rmtree(EPC_WORK, ignore_errors=True)  # delete all the temporary files
             try:
                 EPC_WORK.parent.rmdir()  # and data/tmp itself if now empty
@@ -671,7 +802,8 @@ def _():
       2.3 GB CSV is converted once into a Parquet file holding just the UPRN and its coordinates (British National
       Grid metres, which the spreading step works in). The big CSV is deleted afterwards.
     - `load_postcodes`: **Code-Point Open** (~15 MB zip) gives a British National Grid easting/northing for every
-      postcode in Great Britain. It is read straight out of its zip. Postcodes with positional quality `90` (no
+      postcode in Great Britain, and the ONS code of the local authority it is in today (`la_code`, which the
+      price adjustment uses). It is read straight out of its zip. Postcodes with positional quality `90` (no
       coordinate) are dropped, and postcodes are compared without spaces (`pc_key`).
     - `prepare_lookups` runs everything the *Load the data* step needs that doesn't depend on the years:
       Code-Point Open, the EPC lookup (building it if there's a token and no lookup yet) and OS Open UPRN. It
@@ -710,8 +842,9 @@ def _(build_epc_lookup, fetch_os_product, read_epc_token):
 
 
     def load_postcodes(codepoint_zip):
-        """Code-Point Open as a table: pc_key (postcode without spaces), easting, northing."""
-        cols = ["pc", "pq", "easting", "northing", "cy", "rh", "lh", "cc", "dc", "wc"]  # we only need the first four
+        """Code-Point Open as a table: pc_key (postcode without spaces), easting, northing, la_code (the
+        postcode's current local authority, as an ONS code)."""
+        cols = ["pc", "pq", "easting", "northing", "cy", "rh", "lh", "cc", "dc", "wc"]  # we need pc, pq, easting, northing, dc
         frames = []
         with zipfile.ZipFile(codepoint_zip) as z:
             for name in z.namelist():
@@ -719,15 +852,15 @@ def _(build_epc_lookup, fetch_os_product, read_epc_token):
                     frames.append(
                         pl.read_csv(
                             io.BytesIO(z.read(name)), has_header=False, new_columns=cols,
-                            schema_overrides={"pc": pl.String, "pq": pl.Int32,
-                                              "easting": pl.Float64, "northing": pl.Float64},
-                        ).select("pc", "pq", "easting", "northing")
+                            schema_overrides={"pc": pl.String, "pq": pl.Int32, "easting": pl.Float64,
+                                              "northing": pl.Float64, "dc": pl.String},
+                        ).select("pc", "pq", "easting", "northing", "dc")
                     )
         return (
             pl.concat(frames)
             .filter(pl.col("pq") != 90)
             .with_columns(pc_key=pl.col("pc").str.replace_all(" ", "").str.to_uppercase())
-            .select("pc_key", "easting", "northing")
+            .select("pc_key", "easting", "northing", la_code="dc")
             .unique("pc_key")
         )
 
@@ -787,13 +920,14 @@ def _():
 
 @app.function(hide_code=True)
 def load_sales(ppd_files):
-    """A DuckDB connection with a `ppd` view over the given Price Paid CSVs."""
+    """A DuckDB connection with a `ppd_nominal` view over the given Price Paid CSVs (`adjust_prices` then
+    builds `ppd` from it)."""
     con = duckdb.connect()
     # DuckDB can't take bind parameters in CREATE VIEW, so write the (local) file list in as a literal.
     files = ", ".join("'" + str(p).replace("'", "''") + "'" for p in ppd_files)
     con.execute(
         f"""
-        CREATE OR REPLACE VIEW ppd AS
+        CREATE OR REPLACE VIEW ppd_nominal AS
         SELECT
             tid, price, CAST(date AS DATE) AS date,
             replace(upper(coalesce(postcode, '')), ' ', '') AS pc_key,
@@ -833,6 +967,142 @@ def _():
     mo.md(r"""
     ---
 
+    ## Adjusting prices to today (UK HPI)
+
+    A sale from 2015 and one from 2025 aren't comparable at face value, so every sale also gets an **adjusted
+    price**: what it would sell for in the **reference month**, the latest month of the UK House Price Index
+    (about two months behind today, because the index waits for sales to be registered).
+
+    $$\text{adjusted price} = \text{price} \times
+    \frac{\text{HPI}(\text{area}, \text{type}, \text{reference month})}{\text{HPI}(\text{area}, \text{type}, \text{sale month})}$$
+
+    - **Index.** The [UK House Price Index](https://www.gov.uk/government/collections/uk-house-price-index-reports)
+      (HM Land Registry with ONS) is built from these same Price Paid sales, as a mix-adjusted (hedonic) index, so it
+      tracks the price of a like-for-like home rather than the average of whatever happened to sell. It has a series
+      per **local authority** and per **property type** (detached, semi, terraced, flat), monthly since January
+      1995.
+    - **Area.** The sale's local authority *as it is today*, found from its postcode (`la_code` in Code-Point Open),
+      because the HPI only publishes today's local authorities: the `district` written on older sales often names
+      a council that has since merged (Taunton Deane, Aylesbury Vale, …). If the postcode isn't in Code-Point Open
+      (retired postcodes, about 0.3% of sales), the district name is used when it still matches a local authority;
+      failing that (and for the Isles of Scilly, which has no series of its own) the England & Wales series.
+      `hpi_match` records how the area was found: `postcode`, `district` or `national`.
+    - **Type.** The series for the sale's property type. Where there isn't one, the area's all-properties series:
+      always for `O` (other), which the HPI doesn't break out, and for the City of London's few houses (it has
+      no detached or semi series, and no terraced one before Oct 2015).
+    - **Which series was used** is recorded in `hpi_series`: `LA · type` (the sale's own local authority and
+      property type, the precise case), `LA · all types`, `E&W · type` or `E&W · all types`. The *Load the data*
+      box shows the split for everything loaded, and §1 warns when under 99% of its pins are `LA · type`.
+    - **Month.** The calendar month of the sale. Sales after the reference month (registered before the index
+      caught up) are already at current prices, so they keep their price (factor 1).
+
+    `load_hpi` loads the index (England & Wales areas only) into a DuckDB table `hpi` and returns the reference
+    month. `adjust_prices` then defines the `ppd` view everything else reads: the sales from `ppd_nominal` plus
+    `hpi_area`, `hpi_match`, `hpi_series`, `hpi_factor` and `adj_price`. Because `ppd` is a view, the adjustment costs nothing
+    until a query reads it, and only for the rows it reads.
+
+    The HPI revises its latest few months as late sales are registered, so a refreshed file can move recent
+    adjusted prices by a percent or so.
+    """)
+    return
+
+
+@app.function(hide_code=True)
+def load_hpi(con, hpi_csv):
+    """Load the UK HPI full file into DuckDB table `hpi`, one row per area and month: area_code, area_name
+    (upper case), month, and the index for all properties (i_all) and each type (i_d, i_s, i_t, i_f).
+
+    Keeps England & Wales local authorities and the England & Wales series. Returns the reference month."""
+    path = str(hpi_csv).replace("'", "''")
+    con.execute(
+        f"""
+        CREATE OR REPLACE TABLE hpi AS
+        SELECT AreaCode AS area_code, upper(RegionName) AS area_name, Date AS month,
+               "Index" AS i_all, DetachedIndex AS i_d, SemiDetachedIndex AS i_s,
+               TerracedIndex AS i_t, FlatIndex AS i_f
+        FROM read_csv('{path}', header = true, dateformat = '%d/%m/%Y',
+                      types = {{'Date': 'DATE', 'Index': 'DOUBLE', 'DetachedIndex': 'DOUBLE',
+                               'SemiDetachedIndex': 'DOUBLE', 'TerracedIndex': 'DOUBLE', 'FlatIndex': 'DOUBLE'}})
+        WHERE (regexp_full_match(AreaCode, '(E0[6-9]|W06)\\d{{6}}') OR AreaCode = '{HPI_EW}')
+          AND "Index" IS NOT NULL
+        """
+    )
+    return con.sql(f"SELECT max(month) FROM hpi WHERE area_code = '{HPI_EW}'").fetchall()[0][0]
+
+
+@app.function(hide_code=True)
+def hpi_coverage(counts):
+    """One sentence on which HPI series prices were adjusted with, from {hpi_series: count}: the share on
+    their own local authority and property type, then each fallback that was needed."""
+    total = max(sum(counts.values()), 1)
+
+    def pct(n):
+        return "<0.1%" if 0 < n / total < 0.001 else f"{n / total:.1%}"
+
+    fallbacks = {
+        "LA · all types": "their local authority's all-types series (property type O, which the HPI doesn't "
+                          "break out, or a type with no series in that area)",
+        "E&W · type": "the England & Wales series for their type (area has no series of its own)",
+        "E&W · all types": "the England & Wales all-types series",
+    }
+    parts = [f"{pct(counts[k])} {v}" for k, v in fallbacks.items() if counts.get(k)]
+    text = f"{pct(counts.get('LA · type', 0))} used their own local authority and property type"
+    return text + ("; " + ", ".join(parts) + "." if parts else ".")
+
+
+@app.function(hide_code=True)
+def adjust_prices(con, postcodes, ref_month):
+    """Define the `ppd` view: `ppd_nominal` plus each sale's HPI area, how it was found, the adjustment
+    factor and the price adjusted to `ref_month` (run `load_sales` and `load_hpi` first)."""
+    con.register("_postcodes", postcodes.select("pc_key", "la_code").to_arrow())
+    con.execute("CREATE OR REPLACE TABLE pc_la AS SELECT pc_key, la_code FROM _postcodes")
+    con.unregister("_postcodes")
+    con.execute(f"""
+        CREATE OR REPLACE TABLE hpi_areas AS
+        SELECT DISTINCT area_code, area_name FROM hpi WHERE area_code <> '{HPI_EW}'
+    """)
+    con.execute(
+        f"""
+        CREATE OR REPLACE VIEW ppd AS
+        WITH s AS (
+            SELECT p.*,
+                   coalesce(a1.area_code, a2.area_code, '{HPI_EW}') AS hpi_area,
+                   CASE WHEN a1.area_code IS NOT NULL THEN 'postcode'
+                        WHEN a2.area_code IS NOT NULL THEN 'district'
+                        ELSE 'national' END AS hpi_match,
+                   -- the sale's month, or the reference month for sales after it (factor 1)
+                   least(date_trunc('month', p.date)::DATE, DATE '{ref_month}') AS hpi_month
+            FROM ppd_nominal p
+            LEFT JOIN pc_la c ON c.pc_key = p.pc_key
+            LEFT JOIN hpi_areas a1 ON a1.area_code = c.la_code
+            LEFT JOIN hpi_areas a2 ON a2.area_name = p.district
+        ),
+        f AS (
+            SELECT s.*,
+                   -- the property type's own series (NULL where there isn't one for this area and month)
+                   CASE s.ptype WHEN 'D' THEN r.i_d / h.i_d WHEN 'S' THEN r.i_s / h.i_s
+                                WHEN 'T' THEN r.i_t / h.i_t WHEN 'F' THEN r.i_f / h.i_f END AS type_factor,
+                   r.i_all / h.i_all AS all_factor
+            FROM s
+            LEFT JOIN hpi h ON h.area_code = s.hpi_area AND h.month = s.hpi_month
+            LEFT JOIN hpi r ON r.area_code = s.hpi_area AND r.month = DATE '{ref_month}'
+        )
+        SELECT * EXCLUDE (hpi_month, type_factor, all_factor),
+               -- which series was used: the area (local authority or England & Wales) and the type (own or all)
+               CASE WHEN hpi_area = '{HPI_EW}' THEN 'E&W' ELSE 'LA' END || ' · '
+                   || CASE WHEN type_factor IS NOT NULL THEN 'type' ELSE 'all types' END AS hpi_series,
+               coalesce(type_factor, all_factor) AS hpi_factor,
+               round(price * coalesce(type_factor, all_factor))::BIGINT AS adj_price
+        FROM f
+        """
+    )
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    ---
+
     ## Address matching
 
     `selection_filter` turns §1's controls (district, property types, category B) into a SQL filter on `ppd`,
@@ -857,13 +1127,20 @@ def _():
     add a village name). A match is accepted only if it points to **exactly one** UPRN: if several different
     properties in the postcode fit equally well, the address is left unmatched rather than guessed.
 
-    The result is two temporary tables in DuckDB, which `properties` reads:
+    The result is three temporary tables in DuckDB, which `properties` reads:
 
     - `addr_match(pc_key, paon, saon, street, uprn, match_tier)`: one row per matched sale address;
-    - `uprn_info(uprn, match_tier, easting, northing, floor_area)`: one row per matched property, with its OS Open
-      UPRN coordinate and the floor area from its latest certificate.
+    - `uprn_info(uprn, match_tier, easting, northing)`: one row per matched property, with its OS Open UPRN
+      coordinate;
+    - `addr_certs(pc_key, paon, saon, street, lodged, floor_area)`: the certificates behind each match, with
+      their dates and floor areas, so `properties` can take the floor area from around the time of each sale.
+      Only the certificates **whose address matched** are kept, not every certificate on the UPRN: a UPRN
+      sometimes covers a house *and* its annex (or a building split into flats), each with its own certificate,
+      and taking any certificate on the UPRN could give a house the annex's 29 m². Floor areas outside 15 to
+      1,000 m² are left out (almost always typing errors), and certificates for the same address lodged the same
+      day are combined (median).
 
-    Only UPRNs that OS Open UPRN can place are kept. With exact locations off, both tables are left empty.
+    Only UPRNs that OS Open UPRN can place are kept. With exact locations off, all three tables are left empty.
     How reliable this is: see *How accurate are the pins?* in §1.
     """)
     return
@@ -883,7 +1160,7 @@ def _():
 
 
     def match_uprns(con, where, exact):
-        """Fill the addr_match and uprn_info tables (see above) for the sales matching `where`.
+        """Fill the addr_match, uprn_info and addr_certs tables (see above) for the sales matching `where`.
 
         Returns {"exact", "n_addr" (distinct sale addresses), "n_matched", "tiers" ({tier: count})}."""
         n_addr = con.sql(
@@ -892,7 +1169,9 @@ def _():
         con.execute("""CREATE OR REPLACE TEMP TABLE addr_match (
             pc_key VARCHAR, paon VARCHAR, saon VARCHAR, street VARCHAR, uprn BIGINT, match_tier INTEGER)""")
         con.execute("""CREATE OR REPLACE TEMP TABLE uprn_info (
-            uprn BIGINT, match_tier INTEGER, easting DOUBLE, northing DOUBLE, floor_area DOUBLE)""")
+            uprn BIGINT, match_tier INTEGER, easting DOUBLE, northing DOUBLE)""")
+        con.execute("""CREATE OR REPLACE TEMP TABLE addr_certs (
+            pc_key VARCHAR, paon VARCHAR, saon VARCHAR, street VARCHAR, lodged DATE, floor_area DOUBLE)""")
         tiers = {}
         if exact:
             # The address normaliser (steps 1-4 above).
@@ -915,20 +1194,23 @@ def _():
                        norm_addr(saon || ' ' || paon || ' ' || street) AS k
                 FROM ppd WHERE {where}
             """)
-            # EPC addresses, only for the postcodes we need, in three "readings" (tiers).
+            # EPC certificates, only for the postcodes we need, with their addresses in three "readings" (tiers).
             con.execute(f"""
-                CREATE OR REPLACE TEMP TABLE epc_keys AS
+                CREATE OR REPLACE TEMP TABLE epc_rows AS
                 WITH e AS (
-                    SELECT replace(postcode, ' ', '') AS pc, uprn, address1, address2, address3
+                    SELECT replace(postcode, ' ', '') AS pc, uprn, address1, address2, address3,
+                           floor_area, lodged
                     FROM read_parquet('{EPC_LOOKUP}')
                     WHERE replace(postcode, ' ', '') IN (SELECT pc_key FROM drawn_keys)
                 )
-                SELECT DISTINCT pc, k, uprn, tier FROM (
-                    SELECT pc, uprn, norm_addr(address1 || ' ' || address2 || ' ' || address3) AS k, 1 AS tier FROM e
-                    UNION ALL SELECT pc, uprn, norm_addr(address1 || ' ' || address2), 2 FROM e
-                    UNION ALL SELECT pc, uprn, norm_addr(address1), 3 FROM e
+                SELECT * FROM (
+                    SELECT pc, uprn, norm_addr(address1 || ' ' || address2 || ' ' || address3) AS k, 1 AS tier,
+                           floor_area, lodged FROM e
+                    UNION ALL SELECT pc, uprn, norm_addr(address1 || ' ' || address2), 2, floor_area, lodged FROM e
+                    UNION ALL SELECT pc, uprn, norm_addr(address1), 3, floor_area, lodged FROM e
                 ) WHERE k <> ''
             """)
+            con.execute("CREATE OR REPLACE TEMP TABLE epc_keys AS SELECT DISTINCT pc, k, uprn, tier FROM epc_rows")
             # For each address: the strictest tier with any candidate; accept if exactly one UPRN.
             con.execute("""
                 CREATE OR REPLACE TEMP TABLE best AS
@@ -941,26 +1223,28 @@ def _():
                     GROUP BY d.pc_key, d.paon, d.saon, d.street, e.tier
                 ) WHERE r = 1 AND n_uprn = 1
             """)
-            # Coordinates (OS Open UPRN) and floor area (latest certificate) for each matched UPRN.
+            # Coordinates (OS Open UPRN) for each matched UPRN.
             con.execute(f"""
                 INSERT INTO uprn_info
-                WITH fa AS (
-                    SELECT uprn, arg_max(floor_area, lodged) FILTER (WHERE floor_area IS NOT NULL) AS floor_area
-                    FROM read_parquet('{EPC_LOOKUP}')
-                    WHERE uprn IN (SELECT uprn FROM best)
-                    GROUP BY uprn
-                )
-                SELECT b.uprn, min(b.match_tier)::INTEGER, any_value(u.easting), any_value(u.northing),
-                       any_value(fa.floor_area)
+                SELECT b.uprn, min(b.match_tier)::INTEGER, any_value(u.easting), any_value(u.northing)
                 FROM best b
                 JOIN read_parquet('{OS_UPRN_PARQUET}') u ON u.uprn = b.uprn
-                LEFT JOIN fa ON fa.uprn = b.uprn
                 GROUP BY b.uprn
             """)
             con.execute("""
                 INSERT INTO addr_match
                 SELECT pc_key, paon, saon, street, uprn, match_tier::INTEGER FROM best
                 WHERE uprn IN (SELECT uprn FROM uprn_info)
+            """)
+            # The certificates behind each match: same UPRN, and an address that matched at the same tier.
+            con.execute("""
+                INSERT INTO addr_certs
+                SELECT a.pc_key, a.paon, a.saon, a.street, r.lodged, median(r.floor_area)
+                FROM addr_match a
+                JOIN drawn_keys d USING (pc_key, paon, saon, street)
+                JOIN epc_rows r ON r.pc = a.pc_key AND r.k = d.k AND r.tier = a.match_tier AND r.uprn = a.uprn
+                WHERE r.floor_area BETWEEN 15 AND 1000 AND r.lodged IS NOT NULL
+                GROUP BY ALL
             """)
             tiers = dict(con.sql(
                 "SELECT match_tier, count(*) FROM addr_match GROUP BY 1 ORDER BY 1"
@@ -979,10 +1263,21 @@ def _():
 
     `properties` groups the selected sales into properties, one row each, keeping:
 
-    - the **latest** sale price and date (what the pin shows);
+    - the **latest** sale price and date (what the pin shows), and that price adjusted to the reference month
+      (`latest_adj_price`, with `hpi_match` and `hpi_series` saying how its index was chosen);
     - the number of sales in the years loaded;
-    - a short **sale history** string, e.g. `2019: £250,000 → 2024: £310,000`;
-    - the UPRN, its coordinate and floor area from `uprn_info`, where it was matched.
+    - a short **sale history** string with each adjusted price in brackets, e.g.
+      `2019: £250,000 [£318,000] → 2024: £310,000 [£322,000]`;
+    - the UPRN and its coordinate from `uprn_info`, where it was matched;
+    - the **floor area at the time of the latest sale** (`floor_area`) and the date of the certificate it came
+      from (`floor_area_epc_date`). Since 2008 a home needs an EPC before it is marketed, so the certificate
+      that applied to a sale is normally the latest one lodged on or before it. We use that one if it was still
+      valid (EPCs last 10 years). If there isn't one, or it had expired, we use the first certificate lodged
+      after the sale (older sales, new builds), and only failing that the expired one. Taking each sale's own
+      certificate matters for older sales: for sales in 2012 the property's *latest* certificate was lodged
+      after the sale in about 6 cases in 10, often after an extension or a later let;
+    - **price per m²** of floor area, for the latest sale as paid (`price_m2`) and adjusted (`adj_price_m2`),
+      wherever there is a floor area (15 to 1,000 m², see `addr_certs` above).
 
     **What counts as "the same property"?** Its **UPRN** where `match_uprns` found one, so `FLAT 1, 12 HIGH ST`
     and `1, 12 HIGH ST` are recognised as one flat. Where there is no UPRN it falls back to the exact address text
@@ -1012,6 +1307,22 @@ def properties(con, where):
                 PARTITION BY prop_key, p.date, p.price ORDER BY p.tid
             ) = 1
         ),
+        -- Each sale's floor area: from the latest certificate lodged on or before the sale, if it was still
+        -- valid (EPCs last 10 years); otherwise the first one lodged after the sale; failing that, the old one.
+        sf AS (
+            SELECT s.*,
+                   CASE WHEN cb.lodged >= s.date - INTERVAL 10 YEAR OR ca.lodged IS NULL
+                        THEN cb.floor_area ELSE ca.floor_area END AS sale_floor_area,
+                   CASE WHEN cb.lodged >= s.date - INTERVAL 10 YEAR OR ca.lodged IS NULL
+                        THEN cb.lodged ELSE ca.lodged END AS sale_epc_date
+            FROM s
+            ASOF LEFT JOIN addr_certs cb
+                ON cb.pc_key = s.pc_key AND cb.paon = s.paon AND cb.saon = s.saon AND cb.street = s.street
+               AND cb.lodged <= s.date
+            ASOF LEFT JOIN addr_certs ca
+                ON ca.pc_key = s.pc_key AND ca.paon = s.paon AND ca.saon = s.saon AND ca.street = s.street
+               AND ca.lodged >= s.date
+        ),
         g AS (
             SELECT prop_key,
                    any_value(uprn)              AS uprn,
@@ -1026,15 +1337,24 @@ def properties(con, where):
                    arg_max(tenure, date)        AS tenure,
                    arg_max(new_build, date)     AS new_build,
                    arg_max(price, date)         AS latest_price,
+                   arg_max(adj_price, date)     AS latest_adj_price,
+                   arg_max(sale_floor_area, date) AS floor_area,      -- for the latest sale (see sf)
+                   arg_max(sale_epc_date, date) AS floor_area_epc_date,
+                   arg_max(hpi_match, date)     AS hpi_match,
+                   arg_max(hpi_series, date)    AS hpi_series,
                    max(date)                    AS latest_date,
                    count(*)                     AS n_sales,
                    string_agg(
-                       strftime(date, '%Y') || ': £' || format('{{:,}}', price),
+                       strftime(date, '%Y') || ': £' || format('{{:,}}', price)
+                       || coalesce(' [£' || format('{{:,}}', adj_price) || ']', ''),
                        ' → ' ORDER BY date
                    )                            AS history
-            FROM s GROUP BY prop_key
+            FROM sf GROUP BY prop_key
         )
-        SELECT g.*, u.match_tier, u.easting AS u_easting, u.northing AS u_northing, u.floor_area
+        SELECT g.*, u.match_tier, u.easting AS u_easting, u.northing AS u_northing,
+               -- £ per m² of floor area (already limited to 15-1,000 m² in addr_certs), as paid and adjusted
+               g.latest_price / g.floor_area     AS price_m2,
+               g.latest_adj_price / g.floor_area AS adj_price_m2
         FROM g LEFT JOIN uprn_info u ON u.uprn = g.uprn
         """
     ).to_arrow_table())
@@ -1249,11 +1569,13 @@ def _():
     properties.
 
     - **Hover text.** lonboard's tooltip shows every column of the table, labelled by its column name, so the
-      properties are turned into readable columns first: address, latest sale price, year of sale, property type,
-      tenure, new build, sales in the loaded years, sale history, floor area (from the EPC) and whether the
-      location is exact.
-    - **Colour.** A viridis-like ramp over log₁₀(latest price), clipped to the 2nd–98th percentile of the pins
-      shown, so a few very expensive homes don't wash out everything else.
+      properties are turned into readable columns first: address, latest sale price and its HPI-adjusted value,
+      year of sale, property type, tenure, new build, sales in the loaded years, sale history, floor area at the
+      latest sale (with the year of the EPC it came from), £/m² as paid and adjusted, and whether the location is exact.
+    - **Colour.** A viridis-like ramp over log₁₀ of whatever §1's *Colour by* chooses (a `properties` column:
+      `latest_adj_price`, `latest_price`, `adj_price_m2` or `price_m2`), clipped to the 2nd–98th percentile of the
+      pins that have a value, so a few very expensive homes don't wash out everything else. Pins without a value
+      (no usable floor area, when colouring by £/m²) are grey, and the legend says what share they are.
     - **Starting view.** Zoomed to where most of the pins are. A handful of rows in the raw data have a postcode
       far from the rest of their district, so it fits the 1st–99th percentile box rather than the full extent (the
       stray pins are still there if you zoom out).
@@ -1263,8 +1585,10 @@ def _():
 
 @app.cell(hide_code=True)
 def _(new_map):
-    def price_map(located):
-        """(legend, map) for the located properties."""
+    def price_map(located, ref_label, colour_by="latest_adj_price", colour_label=None):
+        """(legend, map) for the located properties, coloured by the `colour_by` column of `properties`:
+        latest_adj_price, latest_price, adj_price_m2 or price_m2. `ref_label` is the HPI reference month (e.g.
+        "Sep 2026"); `colour_label` names the colour in the legend. Pins without a value are drawn grey."""
         type_names = {"D": "Detached", "S": "Semi-detached", "T": "Terraced",
                       "F": "Flat/maisonette", "O": "Other"}
         tenure_names = {"F": "Freehold", "L": "Leasehold"}
@@ -1281,28 +1605,40 @@ def _(new_map):
         tbl = t.select(
             pl.col("address").alias("Address"),
             pl.Series("Latest sale price", [f"£{p:,}" for p in t["latest_price"]]),
+            pl.Series(f"At {ref_label} prices (UK HPI)",
+                      [f"£{p:,}" if p is not None else "n/a" for p in t["latest_adj_price"]]),
             pl.col("latest_date").dt.year().cast(pl.String).alias("Year of sale"),
             pl.col("ptype").replace_strict(type_names, default="Other").alias("Property type"),
             pl.col("tenure").replace_strict(tenure_names, default="").alias("Tenure"),
             pl.when(pl.col("new_build") == "Y").then(pl.lit("Yes")).otherwise(pl.lit("No")).alias("New build"),
             pl.col("n_sales").alias("Sales in loaded years"),
-            pl.col("history").alias("Sale history"),
+            pl.col("history").alias(f"Sale history [at {ref_label} prices]"),
             pl.when(pl.col("floor_area").is_not_null())
-            .then(pl.col("floor_area").round(0).cast(pl.Int64).cast(pl.String) + pl.lit(" m²"))
-            .otherwise(pl.lit("n/a")).alias("Floor area (from EPC)"),
+            .then(pl.col("floor_area").round(0).cast(pl.Int64).cast(pl.String) + pl.lit(" m² (EPC of ")
+                  + pl.col("floor_area_epc_date").dt.year().cast(pl.String) + pl.lit(")"))
+            .otherwise(pl.lit("n/a")).alias("Floor area at sale (from EPC)"),
+            pl.Series("£/m² as paid", [f"£{v:,.0f}" if v is not None else "n/a" for v in t["price_m2"]]),
+            pl.Series(f"£/m² at {ref_label} prices",
+                      [f"£{v:,.0f}" if v is not None else "n/a" for v in t["adj_price_m2"]]),
             pl.when(pl.col("exact")).then(pl.lit("exact (matched to property ID)"))
             .otherwise(pl.lit("approx. (postcode level)")).alias("Location"),
         )
 
-        # Colour ramp (viridis-like): log price, clipped to p2..p98.
+        # Colour ramp (viridis-like): log of the chosen value, clipped to p2..p98 of the pins that have one.
+        # Pins without a value (no usable EPC floor area, for £/m²) are grey.
         stops = np.array([[68, 1, 84], [65, 68, 135], [42, 120, 142],
                           [34, 168, 132], [122, 209, 81], [253, 231, 37]], dtype=float)
-        logp = np.log10(located["latest_price"].to_numpy().astype(float))
-        lo, hi = np.percentile(logp, [2, 98]) if len(logp) else (0, 1)
-        u = np.clip((logp - lo) / max(hi - lo, 1e-9), 0, 1)
+        vals = located[colour_by].cast(pl.Float64).to_numpy()
+        has = np.isfinite(vals) & (vals > 0)
+        logp = np.full(len(vals), np.nan)
+        logp[has] = np.log10(vals[has])
+        lo, hi = np.percentile(logp[has], [2, 98]) if has.any() else (0, 1)
+        u = np.clip((np.nan_to_num(logp) - lo) / max(hi - lo, 1e-9), 0, 1)
         x = np.linspace(0, 1, len(stops))
         rgb = np.stack([np.interp(u, x, stops[:, k]) for k in range(3)], axis=1)
-        colors = np.column_stack([rgb, np.full(len(u), 210)]).astype(np.uint8)
+        colors = np.column_stack([rgb, np.full(len(u), 210)])
+        colors[~has] = [150, 150, 150, 120]
+        colors = colors.astype(np.uint8)
 
         gdf = gpd.GeoDataFrame(
             tbl.to_pandas(),
@@ -1338,7 +1674,9 @@ def _(new_map):
             <div style="max-width:420px">
             <div style="height:12px;border-radius:3px;background:linear-gradient(to right,{grad})"></div>
             <div style="display:flex;justify-content:space-between;font-size:0.85em">
-            <span>£{10 ** lo:,.0f}</span><span>latest sale price</span><span>£{10 ** hi:,.0f}</span></div></div>
+            <span>£{10 ** lo:,.0f}</span><span>{colour_label or colour_by} (latest sale)</span><span>£{10 ** hi:,.0f}</span></div>
+            {f'<div style="font-size:0.85em;margin-top:2px"><span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:rgb(150,150,150);vertical-align:middle"></span> no usable EPC floor area: {(~has).mean():.1%} of pins</div>' if (~has).any() else ""}
+            </div>
             """
         )
         return legend, the_map
@@ -1420,15 +1758,35 @@ def _():
     - **A matched UPRN is the property *as it is on the EPC***, which can differ slightly from how the sale was
       registered (e.g. a house later converted to flats).
     - **Retired postcodes** can't be located at postcode level (<0.5% in the years tested).
-    - **Sale prices are nominal** (not inflation-adjusted) and cover only sales registered with HMLR, not gifts,
-      right-to-buy discounts, etc.
+    - **Sale prices cover only sales registered with HMLR**, not gifts, right-to-buy discounts, etc.
+    - **Adjusted prices follow the local authority's index**, so faster or slower change within part of a local
+      authority isn't captured, and a property that has been extended or renovated since its sale is adjusted as
+      if it hadn't changed. The further back the sale, the rougher the estimate. The latest few months of the
+      index are provisional and are revised as late sales are registered.
+    - **£/m² needs a floor area, so it only covers properties matched to an EPC.** Flats match less often
+      (about 90% vs 96%), and sales before October 2008 (when EPCs began) can only use a later certificate,
+      which may describe the home after an extension.
+    - **EPC floor areas are approximate.** They are internal areas measured by each assessor, not the agent's
+      advertised figure, and two certificates for the same home typically differ by 3 to 7% (more than 25% for
+      about one detached house in five, partly real changes and partly measurement). Values outside 15 to
+      1,000 m² are left out as typing errors.
+    - **£/m² falls as homes get bigger.** Small flats have the highest £/m², so an area of studios can look
+      "pricier" than one of family houses worth the same. Compare like with like (by property type) or allow
+      for size.
+    - **Floor area leaves out the land.** A detached house on a large plot has its land value counted as £/m²
+      of building, so £/m² runs high where plots are big.
+    - **Leasehold flats** with a short lease or high service charges sell for less without being any smaller,
+      which lowers their £/m².
+    - **Adjusted £/m² assumes small and large homes in a local authority changed in price at the same rate**
+      (the index is by property type, not size).
 
     **Licences.** Price Paid address data may be used for personal/non-commercial use and for displaying
     property-price information (Royal Mail/OS terms); EPC *address* data may only be used for
     energy-efficiency-related purposes or non-commercial research (UPRNs themselves are open). Keep this internal
     unless you've checked those terms. Attribution: *Contains HM Land Registry data © Crown copyright and database
     right 2026. This data is licensed under the Open Government Licence v3.0.* *Contains OS data © Crown copyright
-    and database right 2026.* EPC data © Crown copyright, from the MHCLG EPC register.
+    and database right 2026.* EPC data © Crown copyright, from the MHCLG EPC register. The UK House Price Index is
+    published by HM Land Registry with the Office for National Statistics under the same Open Government Licence.
     """)
     return
 

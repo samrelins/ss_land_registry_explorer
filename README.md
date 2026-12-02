@@ -40,8 +40,9 @@ or paste it into chat. The token is only used for the one-off EPC build.
 | `raw/price_paid/` | HMLR yearly sales CSVs | ~160 MB / year | notebook downloads |
 | `raw/code_point_open/` | OS postcode centres | ~15 MB | notebook downloads |
 | `raw/os_open_uprn/` | OS UPRN coordinates (zip) | ~620 MB | notebook downloads |
+| `raw/uk_hpi/` | UK House Price Index full file (latest monthly release) | ~35 MB | notebook downloads; refreshed when a new release is out |
 | `processed/os_open_uprn.parquet` | UPRN -> coordinates | ~240 MB | built once from the zip |
-| `processed/epc_lookup.parquet` | EPC postcode, address lines, UPRN, floor area | ~575 MB | built once from the EPC bulk file |
+| `processed/epc_lookup.parquet` | Every EPC certificate's postcode, address lines, UPRN, floor area and date | ~260 MB | built once from the EPC bulk file |
 
 **EPC build:** the API's bulk file is an 8 GB zip (~98 GB unpacked), but most of it is
 "recommendations" data we don't use. The notebook reads the zip remotely and downloads only the
@@ -64,4 +65,4 @@ locations only.
   research); see "Limitations and licences" at the end of the notebook. Keep outputs internal unless you've checked. The
   UPRN and floor-area columns are open data.
 * Selecting `(ALL ENGLAND & WALES)` runs the address matching over every sale in the selected
-  years: about 45 s and ~8 GB of memory for 2023-25.
+  years: about 45 s and ~9 GB of memory for 2023-25.
