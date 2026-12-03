@@ -1,7 +1,9 @@
 # Property prices map
 
-Interactive marimo notebook that puts England & Wales house sales (HM Land Registry
-Price Paid Data) on a map. Locations are exact (building-level) where the sale address can be
+Interactive marimo notebook that puts England & Wales homes on a map: every house sale (HM Land
+Registry Price Paid Data) plus every home in the Energy Performance Certificate (EPC) register,
+including rented homes that rarely sell, with tenure (owner-occupied / private rent / social rent),
+property type, age, floor area and rooms from the EPCs. Locations are exact (building-level) where the sale address can be
 matched to an Energy Performance Certificate (EPC) -> UPRN -> OS Open UPRN coordinate, and
 postcode-level (OS Code-Point Open) otherwise.
 
@@ -9,7 +11,7 @@ postcode-level (OS Code-Point Open) otherwise.
 
 ```bash
 uv sync                                   # create the environment
-uv run marimo edit house_prices_map.py    # open the notebook (runs automatically)
+uv run marimo edit land_registry_notebook.py    # open the notebook (runs automatically)
 ```
 
 The first run downloads and builds several things (see below) and takes a while, mostly
@@ -23,7 +25,7 @@ token:
 
 1. Sign in (free GOV.UK One Login) at <https://get-energy-performance-data.communities.gov.uk/>
    and copy the **bearer token** from your *my account* page.
-2. Create a file called `.env` in the project folder (next to `house_prices_map.py`) containing
+2. Create a file called `.env` in the project folder (next to `land_registry_notebook.py`) containing
    one line:
 
    ```
@@ -41,8 +43,9 @@ or paste it into chat. The token is only used for the one-off EPC build.
 | `raw/code_point_open/` | OS postcode centres | ~15 MB | notebook downloads |
 | `raw/os_open_uprn/` | OS UPRN coordinates (zip) | ~620 MB | notebook downloads |
 | `raw/uk_hpi/` | UK House Price Index full file (latest monthly release) | ~35 MB | notebook downloads; refreshed when a new release is out |
+| `processed/sales_by_uprn.parquet` | Every sale since 2007 matched to its UPRN (first and latest sale, history), used to infer tenure for new builds | ~140 MB | built from the Price Paid files (about 2 minutes); rebuilt monthly |
 | `processed/os_open_uprn.parquet` | UPRN -> coordinates | ~240 MB | built once from the zip |
-| `processed/epc_lookup.parquet` | Every EPC certificate's postcode, address lines, UPRN, floor area and date | ~260 MB | built once from the EPC bulk file |
+| `processed/epc_lookup.parquet` | Every EPC certificate's postcode, address lines, UPRN, date, floor area, tenure, reason, property type, built form, age band, floor level and rooms | ~330 MB | built once from the EPC bulk file |
 
 **EPC build:** the API's bulk file is an 8 GB zip (~98 GB unpacked), but most of it is
 "recommendations" data we don't use. The notebook reads the zip remotely and downloads only the
@@ -52,9 +55,9 @@ the temporary files. The zip is never stored. While it runs, the only files on d
 folder is deleted when the build finishes. If the build is interrupted, re-running the notebook
 resumes from the last finished year. It takes a few minutes and is never repeated.
 
-To keep more EPC columns (rooms, age band, ...) edit `condense_csv` (and the merge in `build_epc_lookup`) in the
-notebook's Reference section, under "EPC lookup", then delete
-`data/processed/epc_lookup.parquet` to rebuild it.
+To keep more EPC columns (energy rating, heating costs, ...) edit `condense_csv` and
+`EPC_COLUMNS` in the notebook (Reference section, "EPC lookup") and bump `EPC_LOOKUP_VERSION`; a
+lookup missing a column is rebuilt automatically on the next run.
 
 Without a token (and without an existing lookup) the notebook still works, using postcode-level
 locations only.

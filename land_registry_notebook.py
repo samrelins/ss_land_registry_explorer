@@ -36,8 +36,16 @@ with app.setup(hide_code=True):
     OS_UPRN_DIR = RAW / "os_open_uprn"  # OS UPRN coordinates (zip)
     HPI_DIR = RAW / "uk_hpi"  # UK House Price Index full file (monthly CSV)
     PROCESSED = ROOT / "data" / "processed"  # compact files derived from the raw ones
-    EPC_LOOKUP = PROCESSED / "epc_lookup.parquet"  # EPC postcode, address lines, UPRN, floor area
+    EPC_LOOKUP = PROCESSED / "epc_lookup.parquet"  # every EPC certificate: address, UPRN and the columns below
+    # The EPC columns the lookup keeps (see "EPC lookup" in the Reference). A lookup missing any of them is
+    # rebuilt automatically (the old one is used until the new one is ready).
+    EPC_COLUMNS = ["postcode", "address1", "address2", "address3", "uprn", "floor_area", "lodged",
+                   "la_code", "tenure_raw", "reason_raw", "property_type", "built_form", "age_band",
+                   "floor_level", "rooms", "heated_rooms"]
+    EPC_LOOKUP_VERSION = 2
     OS_UPRN_PARQUET = PROCESSED / "os_open_uprn.parquet"  # UPRN -> easting, northing
+    SALES_LOOKUP = PROCESSED / "sales_by_uprn.parquet"  # every sale since SALES_FROM_YEAR, by UPRN
+    SALES_FROM_YEAR = 2007  # the year before EPCs began
     EPC_WORK = ROOT / "data" / "tmp" / "epc_build"  # TEMPORARY files while building the EPC lookup
     ENV_FILE = ROOT / ".env"  # holds your EPC_API_TOKEN (git-ignored)
 
@@ -122,7 +130,22 @@ def _(fetch_hpi, load_postcodes, prepare_lookups):
 
 
 @app.cell(hide_code=True)
-def _(TOKEN_HELP, fetch_price_paid, hpi_file, lookups, postcodes, years):
+def _(fetch_price_paid, lookups, match_uprns):
+    # Every sale since 2007 by UPRN, for tenure (see "Sales history lookup"): independent of the years loaded.
+    sales_lookup = ensure_sales_lookup(fetch_price_paid, match_uprns, exact=lookups["exact"])
+    return (sales_lookup,)
+
+
+@app.cell(hide_code=True)
+def _(
+    TOKEN_HELP,
+    fetch_price_paid,
+    hpi_file,
+    lookups,
+    postcodes,
+    sales_lookup,
+    years,
+):
     con = load_sales(fetch_price_paid(*years.value))
     ref_month = load_hpi(con, hpi_file)
     adjust_prices(con, postcodes, ref_month)
@@ -142,7 +165,8 @@ def _(TOKEN_HELP, fetch_price_paid, hpi_file, lookups, postcodes, years):
         f"- Prices adjusted to **{ref_label}**, the latest month of the UK House Price Index. "
         f"{hpi_coverage(_series)}\n"
         f"- Postcode-level locations ready (OS Code-Point Open).\n"
-        f"- {lookups['message']}"
+        f"- {lookups['message']}\n"
+        f"- {sales_lookup['message']}"
     )]
     if not lookups["exact"]:
         _parts.append(mo.accordion({"How to set up exact locations (EPC API token)": TOKEN_HELP}))
@@ -156,12 +180,23 @@ def _():
         mo.md(r"""
     ---
 
-    # 1. House sales on a map
+    # 1. Homes on a map: sales and the EPC register
 
-    **What this does.** Puts one pin on the map for every property sold in the years you loaded, coloured by what
-    it last sold for. Hover over a pin to see its address, latest price and year, that price adjusted to today's
-    prices with the UK House Price Index, sale history, property type, tenure, floor area, and how precisely it is
-    located.
+    **What this does.** Puts one pin on the map for **every home** in a local authority: every home sold in the
+    years you loaded, plus every home in the Energy Performance Certificate (EPC) register. A home needs an EPC
+    when it is built, sold or **let**, so the register also covers most rented homes, which rarely appear in the
+    sales data. Pins can be coloured by **tenure** (owner-occupied, private rent, social rent), property type,
+    size, rooms, age or price. Click a pin to see its address, tenure and the certificate it came from, the
+    home's type, age, floor area and rooms, its EPC history (e.g. a private let in 2012, then sold to an
+    owner-occupier in 2020), and for sold homes the latest price, that price adjusted to today's prices with the UK
+    House Price Index, sale history and how precisely it is located.
+
+    **Reading tenure.** Tenure is as recorded on the home's latest certificate that records one, which may be
+    years old; the details box says when, and warns when the home has sold since. The register misses homes not
+    sold, let or built since 2008 (mostly long-held owner-occupied homes), so **renting looks more common than it
+    is**, though social renting can be understated on settled estates. Compare areas with each other rather than
+    reading the shares as true percentages. See *Every home: the
+    EPC register* in the Reference.
 
     **How it works.**
     """),
@@ -193,34 +228,52 @@ def _():
     to sell. So the notebook matches each sale's address to a certificate address in the same postcode to find its
     UPRN, and with it an **exact, building-level** location. Sales that can't be matched are placed at the centre of
     their postcode, which is only right to roughly the street. Repeat sales of a property are grouped into one pin,
-    using the UPRN to recognise the same property where there is one. The hover text says which kind of location
+    using the UPRN to recognise the same property where there is one. The details box says which kind of location
     every pin has. The Reference explains each step, and why these datasets.
 
     **How to use it.** Set the controls below; the map redraws.
 
-    - **District**: a local authority, or `(ALL ENGLAND & WALES)`. A browser can draw a few hundred thousand pins
-      but not millions, so if there are more properties than **Maximum pins**, a random sample is drawn.
-    - **Property types**: `D` detached, `S` semi, `T` terraced, `F` flats, `O` other.
+    - **Local authority**: as it is today (homes are placed in one by their postcode), or `(ALL ENGLAND &
+      WALES)`. A browser can draw a few hundred thousand pins but not millions, so if there are more homes than
+      **Maximum pins**, a random sample is drawn.
+    - **Homes shown**: *every home* (sold homes plus the EPC register), or *only homes sold* in the loaded years
+      (the sales-only view; sold homes still show their EPC details).
+    - **Property types**: detached, semi, terraced, flats, other. For sold homes this is the type on the sale;
+      for the rest it comes from the EPC (property type and built form). *Other / not recorded* includes park
+      homes and the few houses whose EPC doesn't say detached, semi or terraced.
     - **Include additional (category B) sales**: off by default. These are less representative of the open market
       (repossessions, sales to companies, buy-to-lets bought with a mortgage, …).
-    - **Use exact locations**: match addresses to EPCs as described above. Untick to use postcode centres only.
+    - **Use exact locations**: match addresses to EPCs as described above. Untick to use postcode centres only
+      (only with *only homes sold*: showing every home needs the match, to recognise sold homes in the register).
     - **Spread pins that share a location**: properties on the same spot (a whole postcode centre, or the flats
       in one building) are fanned out a few metres so each keeps its own pin. Untick to see them stacked.
-    - **Colour by**: what the pin colour shows, from the latest sale:
-      - *price at today's prices* (the default): adjusted to the latest month of the UK House Price Index, so a
+    - **Unsold homes: only if their latest EPC is from**: leave out homes not sold in the loaded years whose
+      latest certificate is older than this year, since their tenure is likelier to be out of date. 2008 keeps all.
+    - **Colour by**: what the pin colour shows:
+      - *tenure* (the default): owner-occupied, private rent or social rent, from the EPC; for new builds whose
+        certificates don't say, inferred from their sales since 2007 (latest bought by a private buyer →
+        owner-occupied; bought new by a company or never sold → *rented, sector unknown*, dark grey). Light grey where
+        nothing says (homes with no EPC, and the few left). The details box says where each tenure came from;
+      - *property type*: detached or semi, terraced, flat or maisonette;
+      - *price at today's prices*: the latest sale, adjusted to the latest month of the UK House Price Index, so a
         2015 sale and a 2025 sale are compared like for like (see *Adjusting prices to today* in the Reference);
-      - *price as paid*;
-      - *£/m² at today's prices* and *£/m² as paid*: the price divided by the floor area on the property's EPC.
-        This compares homes of different sizes, but only properties matched to an EPC have a floor area, so
-        the rest are drawn grey.
+        and *price as paid*;
+      - *£/m² at today's prices* and *£/m² as paid*: the price divided by the floor area on the home's EPC at
+        the time of the sale;
+      - *floor area*, *habitable rooms*, *age of building* (the middle of the EPC's construction age band) and
+        *year of latest EPC*.
 
-    On the map: **⌘ + scroll** (Ctrl + scroll on Windows, or pinch) to zoom, **drag** to pan. Colour is
-    the chosen price on a log scale (so a £2M house doesn't wash out everything else), stretched over the
-    2nd to 98th percentile of the pins shown.
+      Price colourings only apply to sold homes, so with *every home* the others are grey.
 
-    > **Heads-up on size:** the address matching runs over *every* sale in your selection, not just the pins
-    > drawn. A single district is near-instant; `(ALL ENGLAND & WALES)` for 2023–25 takes about 45 s and 9 GB of
-    > memory, and more years need proportionally more.
+    On the map: **⌘ + scroll** (Ctrl + scroll on Windows, or pinch) to zoom, **drag** to pan, **click** a pin for its
+    details (click empty map or press Esc to close them). Numbers are
+    coloured on a ramp stretched over the 2nd to 98th percentile of the pins shown, on a log scale for prices,
+    £/m² and floor area (so a £2M house doesn't wash out everything else).
+
+    > **Heads-up on size:** the address matching runs over *every* sale in your selection, and *every home*
+    > reads the whole EPC register for the area, not just the pins drawn. A single local authority takes a few
+    > seconds; `(ALL ENGLAND & WALES)` for 2023–25 takes about 45 s and 9 GB of memory for the sales alone, and
+    > much more with every home (about 20 million of them), so use *only homes sold* there.
     """),
         mo.accordion({
             "How accurate are the pins?": mo.md(r"""
@@ -243,17 +296,23 @@ def _():
 
 @app.cell(hide_code=True)
 def _(con, lookups, ref_label):
-    _districts = [r[0] for r in con.execute(
-        "SELECT DISTINCT district FROM ppd WHERE district <> '' ORDER BY 1"
-    ).fetchall()]
+    # Local authorities as they are today (the UK HPI's list): name -> ONS code.
+    _areas = dict(con.execute(
+        "SELECT area_name, area_code FROM hpi_areas ORDER BY area_name"
+    ).fetchall())
     district = mo.ui.dropdown(
-        options=[ALL_EW] + _districts,
-        value="CAMBRIDGE" if "CAMBRIDGE" in _districts else _districts[0],
-        label="District", searchable=True,
+        options={ALL_EW: ALL_EW, **_areas},
+        value="CAMBRIDGE" if "CAMBRIDGE" in _areas else next(iter(_areas)),
+        label="Local authority", searchable=True,
     )
+    _show_options = {"Every home (EPC register + sales)": "all", "Only homes sold in the loaded years": "sold"}
+    if not lookups["homes"]:
+        _show_options = {"Only homes sold in the loaded years": "sold"}
+    show = mo.ui.radio(options=_show_options, value=next(iter(_show_options)), label="Homes shown",
+                       inline=True)
     ptypes = mo.ui.multiselect(
         options={"Detached": "D", "Semi-detached": "S", "Terraced": "T",
-                 "Flat / maisonette": "F", "Other": "O"},
+                 "Flat / maisonette": "F", "Other / not recorded": "O"},
         value=["Detached", "Semi-detached", "Terraced", "Flat / maisonette"],
         label="Property types",
     )
@@ -263,26 +322,50 @@ def _(con, lookups, ref_label):
         label="Use exact locations (EPC → UPRN match)",
     )
     spread = mo.ui.checkbox(value=True, label="Spread pins that share a location")
+    min_epc_year = mo.ui.dropdown(
+        options={("2008 (all)" if _y == 2008 else f"{_y} or later"): _y
+                 for _y in range(2008, date.today().year + 1)},
+        value="2008 (all)", label="Unsold homes: only if their latest EPC is from",
+    )
+    _colour_options = {  # label -> column of `all_homes` (see COLOUR_OPTIONS)
+        "Tenure (EPC)": "tenure",
+        "Property type": "ptype_group",
+        f"Price at today's prices ({ref_label})": "latest_adj_price",
+        "Price as paid": "latest_price",
+        f"£/m² at today's prices ({ref_label})": "adj_price_m2",
+        "£/m² as paid": "price_m2",
+        "Floor area (latest EPC)": "floor_area",
+        "Habitable rooms": "rooms",
+        "Age of building": "build_year",
+        "Year of latest EPC": "epc_year",
+    }
     colour_by = mo.ui.dropdown(
-        options={  # label -> column of `properties`
-            f"Price at today's prices ({ref_label})": "latest_adj_price",
-            "Price as paid": "latest_price",
-            f"£/m² at today's prices ({ref_label})": "adj_price_m2",
-            "£/m² as paid": "price_m2",
-        },
-        value=f"Price at today's prices ({ref_label})", label="Colour by",
+        options=_colour_options,
+        value="Tenure (EPC)" if lookups["homes"] else f"Price at today's prices ({ref_label})",
+        label="Colour by",
     )
     max_pins = mo.ui.slider(
         start=10_000, stop=1_000_000, step=10_000, value=200_000,
         label="Maximum pins", show_value=True, debounce=True,
     )
     mo.vstack([
-        district, ptypes,
+        district, show, ptypes,
         mo.hstack([include_b, use_exact, spread], justify="start"),
+        min_epc_year,
         colour_by,
         max_pins,
     ])
-    return colour_by, district, include_b, max_pins, ptypes, spread, use_exact
+    return (
+        colour_by,
+        district,
+        include_b,
+        max_pins,
+        min_epc_year,
+        ptypes,
+        show,
+        spread,
+        use_exact,
+    )
 
 
 @app.cell(hide_code=True)
@@ -293,59 +376,99 @@ def _(
     lookups,
     match_uprns,
     ptypes,
+    sales_lookup,
     selection_filter,
+    show,
     use_exact,
 ):
-    # Match addresses and group sales into properties. Kept apart from the map cell so that changing the
-    # pin count or spreading doesn't redo the matching.
+    # Match addresses, group sales into properties and summarise the EPC register's homes. Kept apart from the
+    # map cells so that changing the pin count, colour or spreading doesn't redo the matching. Showing every
+    # home needs the UPRN matching (to join sold homes to their EPCs), so it is always on then.
     _where = selection_filter(district.value, ptypes.value, include_b.value)
-    with mo.status.spinner(title="Matching addresses and grouping sales into properties…"):
-        match_stats = match_uprns(con, _where, exact=bool(use_exact.value and lookups["exact"]))
+    _exact = bool((use_exact.value or show.value == "all") and lookups["exact"])
+    with mo.status.spinner(title="Matching addresses, grouping sales and reading the EPC register…"):
+        match_stats = match_uprns(con, _where, exact=_exact)
         props = properties(con, _where)
+        epc_homes(con, district.value, available=lookups["homes"], sales=sales_lookup["ready"])
     return match_stats, props
+
+
+@app.cell(hide_code=True)
+def _(con, min_epc_year, props, ptypes, show):
+    homes = all_homes(con, props, ptypes.value, min_epc_year.value, sold_only=show.value == "sold")
+    return (homes,)
 
 
 @app.cell(hide_code=True)
 def _(
     colour_by,
+    homes,
+    homes_map,
+    homes_view,
+    map_state,
     match_stats,
     max_pins,
     postcodes,
-    price_map,
-    props,
     ref_label,
     spread,
+    years,
 ):
-    _sampled = props.height > max_pins.value
-    _drawn = props.sample(max_pins.value, seed=0) if _sampled else props
+    _sampled = homes.height > max_pins.value
+    _drawn = homes.sample(max_pins.value, seed=0) if _sampled else homes
     _located, _n = locate(_drawn, postcodes, spread=spread.value)
-    _legend, _map = price_map(_located, ref_label, colour_by=colour_by.value, colour_label=colour_by.selected_key)
+    _years = f"{years.value[0]}–{years.value[1]}" if years.value[0] != years.value[1] else str(years.value[0])
+    # Re-zoom only when the set of homes changes (area, filters), not when the colour or spreading does.
+    _refit = map_state.get("homes") is not homes
+    map_state["homes"] = homes
+    _legend = homes_map(homes_view, _located, ref_label, _years, colour_by=colour_by.value,
+                        colour_label=colour_by.selected_key, refit=_refit)
 
-    # Headline numbers, all as shares of the pins on the map. "Matched to an EPC" and "exact location" are the
-    # same set: a property is exact exactly when its sale address matched an EPC (and OS could place the UPRN).
+    # Headline numbers, all as shares of the pins on the map.
     _pins = max(_located.height, 1)
-    _floor = int(_located["floor_area"].is_not_null().sum()) if _located.height else 0
+    _sold = int(_located["sold"].sum()) if _located.height else 0
+    _ten = dict(_located.group_by("tenure").len().iter_rows()) if _located.height else {}
+    _sectors = ("Owner-occupied", "Private rent", "Social rent")
+    _known = max(sum(_ten.get(k, 0) for k in _sectors), 1)
     _stats = mo.hstack([
-        mo.stat(f"{_located.height:,}", label="Pins on the map",
-                caption=f"random sample of {props.height:,} properties" if _sampled else "every property selected"),
-        mo.stat(f"{_n['exact'] / _pins:.1%}", label="Matched to an EPC",
-                caption="exact location" if match_stats["exact"] else "exact locations off"),
-        mo.stat(f"{_floor / _pins:.1%}", label="With EPC floor area"),
-        mo.stat(f"{_n['postcode'] / _pins:.1%}", label="Postcode-level location",
-                caption=f"{_n['none'] / max(_drawn.height, 1):.1%} more had no location (not shown)" if _n["none"] else None),
+        mo.stat(f"{_located.height:,}", label="Homes on the map",
+                caption=f"random sample of {homes.height:,}" if _sampled else "every home selected"),
+        mo.stat(f"{_sold / _pins:.1%}", label=f"Sold in {_years}"),
+        mo.stat(f"{_ten.get('Owner-occupied', 0) / _known:.0%} · {_ten.get('Private rent', 0) / _known:.0%} · "
+                f"{_ten.get('Social rent', 0) / _known:.0%}",
+                label="Owner · private rent · social rent",
+                caption=f"of the {_known / _pins:.0%} with a known tenure; "
+                        f"{_ten.get('Rented, sector unknown', 0) / _pins:.0%} more rented, sector unknown"),
+        mo.stat(f"{_n['exact'] / _pins:.1%}", label="Exact location",
+                caption=f"{_n['postcode'] / _pins:.1%} postcode-level"
+                + (f"; {_n['none']:,} more had no location" if _n["none"] else "")
+                if match_stats["exact"] else "exact locations off"),
     ], justify="start", gap=2)
 
-    # Price-index coverage: nearly always ~100% local authority + property type, so only speak up when it isn't
-    # (e.g. the Isles of Scilly, the City of London's houses, or property type O switched on).
-    _series = dict(_located.group_by("hpi_series").len().iter_rows()) if _located.height else {}
-    _precise = _series.get("LA · type", 0) / max(_located.height, 1)
+    # Price-index coverage (sold homes only): nearly always ~100% local authority + property type, so only speak
+    # up when it isn't (e.g. the Isles of Scilly, the City of London's houses, or property type O switched on).
+    _sold_pins = _located.filter(pl.col("sold")) if _located.height else _located
+    _series = dict(_sold_pins.group_by("hpi_series").len().iter_rows()) if _sold_pins.height else {}
+    _precise = _series.get("LA · type", 0) / max(_sold_pins.height, 1)
     _hpi_note = (
-        mo.callout(mo.md(f"**Adjusted prices on this map are less local than usual.** Of the pins shown, "
+        mo.callout(mo.md(f"**Adjusted prices on this map are less local than usual.** Of the sold homes shown, "
                          f"{hpi_coverage(_series)}"), kind="warn")
-        if _located.height and _precise < 0.99 else None
+        if _sold_pins.height and _precise < 0.99 else None
     )
-    mo.vstack([_stats, _hpi_note, _legend, _map])
+    mo.vstack([_x for _x in (_stats, _hpi_note, _legend) if _x is not None])
     return
+
+
+@app.cell(hide_code=True)
+def _(new_map):
+    # The §1 map, made once: the cell above swaps its layer on each change, rather than building a new map
+    # (each new map takes two of the browser's ~16 WebGL contexts; see *Drawing the map*).
+    from lonboard.view_state import MapViewState as _MapViewState
+
+    homes_view = new_map([], height=700,  # starts over England & Wales until the first pins are drawn
+                         view_state=_MapViewState(longitude=-2.0, latitude=52.6, zoom=5.5))
+    map_state = {"homes": None}  # the homes last drawn, to tell when to re-zoom
+    homes_view
+    return homes_view, map_state
 
 
 @app.cell(hide_code=True)
@@ -398,9 +521,11 @@ def _():
     | Adjusting prices to today | `load_hpi`, `adjust_prices` | Load the data, §1 |
     | Address matching | `selection_filter`, `match_uprns` | §1 |
     | One row per property | `properties` | §1 |
+    | Sales history lookup | `ensure_sales_lookup` | §1 (tenure) |
+    | Every home: the EPC register | `epc_homes` (tenure rules), `all_homes` | §1 |
     | Coordinates and spreading | `locate` | §1 |
-    | Map rules | `new_map`: how every map behaves (zoom, no rotate, hover box) | every map |
-    | Drawing the map | `price_map` | §1 |
+    | Map rules | `new_map`: how every map behaves (zoom, no rotate, details on click) | every map |
+    | Drawing the map | `homes_map`, `COLOUR_OPTIONS` | §1 |
     | Address lookup | (an interactive check of the matching) | checking |
     | Limitations and licences | | everything |
 
@@ -558,9 +683,12 @@ def _():
 
     1. asks the EPC API for the bulk file (this is what the token is for) and downloads **only the
        `certificates` part (~5 GB)**, one year at a time, never storing the zip;
-    2. unpacks each year and `condense_csv` keeps just **postcode, address lines, UPRN, floor area and
-       lodgement date** of every certificate, throwing the rest away. Every certificate, not just the latest,
-       so that each sale can use the floor area from its own time (see *One row per property*);
+    2. unpacks each year and `condense_csv` keeps just the columns in `EPC_COLUMNS` of every certificate:
+       **postcode, address lines, UPRN, floor area, lodgement date, local authority, tenure, why the certificate
+       was made, property type, built form, construction age band, floor level and numbers of habitable and
+       heated rooms**, throwing the rest away. Every certificate, not just the latest, so that each sale can use
+       the floor area from its own time (see *One row per property*) and each home keeps its tenure history
+       (see *Every home*);
     3. merges the years into `data/processed/epc_lookup.parquet`, sorted by postcode, a few hundred MB instead of
        ~98 GB, and deletes everything else.
 
@@ -574,10 +702,10 @@ def _():
     (`_RangeFile`) we can list its files and download just the ones we want. The API's download links expire
     after ~30 seconds, so a fresh one is requested whenever the current one is getting old.
 
-    **To keep more EPC columns** (rooms, age band, …), add them to `condense_csv` and to the merge in
-    `build_epc_lookup`, then delete `data/processed/epc_lookup.parquet` to rebuild it. (A lookup built before
-    December 2026 kept only each address's latest certificate; it still works, but every sale then gets the
-    latest floor area. Delete it to rebuild with every certificate.)
+    **To keep more EPC columns** (energy rating, heating costs, …), add them to `condense_csv` and to
+    `EPC_COLUMNS` (in the setup block) and bump `EPC_LOOKUP_VERSION`. A lookup missing any column in `EPC_COLUMNS`
+    is rebuilt automatically on the next run (the old one is kept until the new one is ready); without a token the
+    older lookup still works for sold homes.
 
     The token setup, which the *Load the data* box also shows when the lookup is missing:
     """)
@@ -699,21 +827,37 @@ def _():
 
 
     def condense_csv(csv_path, part_path):
-        """One year of certificates -> Parquet with just the columns we keep: one row per certificate
-        (address, UPRN, floor area, lodgement date), so each sale can use the certificate from its own time."""
+        """One year of certificates -> Parquet with just the columns we keep (EPC_COLUMNS): one row per
+        certificate, so each sale can use the certificate from its own time and each home keeps its history."""
         duckdb.connect().execute(
             f"""
             COPY (
-                SELECT DISTINCT postcode, address1, address2, address3, uprn,
-                       CASE WHEN floor_area > 0 THEN floor_area END AS floor_area, lodged
+                SELECT DISTINCT {", ".join(EPC_COLUMNS)}
                 FROM (
                     SELECT upper(trim(coalesce(postcode, '')))  AS postcode,
                            trim(coalesce(address1, ''))         AS address1,
                            trim(coalesce(address2, ''))         AS address2,
                            trim(coalesce(address3, ''))         AS address3,
                            TRY_CAST(uprn AS BIGINT)             AS uprn,
-                           TRY_CAST(total_floor_area AS DOUBLE) AS floor_area,
-                           TRY_CAST(lodgement_date AS DATE)     AS lodged
+                           CASE WHEN TRY_CAST(total_floor_area AS DOUBLE) > 0
+                                THEN TRY_CAST(total_floor_area AS DOUBLE) END AS floor_area,
+                           TRY_CAST(lodgement_date AS DATE)     AS lodged,
+                           nullif(trim(local_authority), '')    AS la_code,
+                           -- tenure and why the certificate was made, as written (lower case): classified
+                           -- when read (epc_tenure macro), so the rules can change without a rebuild
+                           nullif(lower(trim(tenure)), '')      AS tenure_raw,
+                           nullif(lower(trim(transaction_type)), '') AS reason_raw,
+                           nullif(trim(property_type), '')      AS property_type,
+                           CASE WHEN lower(trim(built_form)) IN ('', 'not recorded', 'no data!') THEN NULL
+                                ELSE trim(built_form) END       AS built_form,
+                           CASE WHEN regexp_matches(
+                                   regexp_replace(trim(construction_age_band), '^England and Wales: ', ''),
+                                   '^(before|[12][0-9]{{3}})')
+                                THEN regexp_replace(trim(construction_age_band), '^England and Wales: ', '')
+                           END                                  AS age_band,
+                           nullif(lower(trim(floor_level)), '') AS floor_level,
+                           round(TRY_CAST(number_habitable_rooms AS DOUBLE))::INTEGER AS rooms,
+                           round(TRY_CAST(number_heated_rooms AS DOUBLE))::INTEGER    AS heated_rooms
                     FROM read_csv('{csv_path}', all_varchar = true, ignore_errors = true,
                                   quote = '"', escape = '"')
                 )
@@ -735,7 +879,7 @@ def _():
     def build_epc_lookup(token, dest=EPC_LOOKUP):
         """The one-off build of the EPC lookup (see above) into `dest`. Returns None on success, else a message
         saying what went wrong."""
-        parts = EPC_WORK / "parts"
+        parts = EPC_WORK / f"parts_v{EPC_LOOKUP_VERSION}"  # versioned, so old-format parts are never reused
         try:
             names = [n for n, _ in epc_certificate_members(token)]
             parts.mkdir(parents=True, exist_ok=True)  # only create temp files once we know we can start
@@ -768,7 +912,7 @@ def _():
             duckdb.connect().execute(
                 f"""
                 COPY (
-                    SELECT DISTINCT postcode, address1, address2, address3, uprn, floor_area, lodged
+                    SELECT DISTINCT {", ".join(EPC_COLUMNS)}
                     FROM read_parquet('{parts}/*.parquet')
                     ORDER BY postcode, uprn, lodged
                 ) TO '{tmp}' (FORMAT parquet, COMPRESSION zstd)
@@ -841,6 +985,12 @@ def _(build_epc_lookup, fetch_os_product, read_epc_token):
         return OS_UPRN_PARQUET
 
 
+    def epc_lookup_current():
+        """True if the EPC lookup has every column in EPC_COLUMNS (older builds kept fewer)."""
+        have = {r[0] for r in duckdb.connect().sql(f"DESCRIBE SELECT * FROM '{EPC_LOOKUP}'").fetchall()}
+        return set(EPC_COLUMNS) <= have
+
+
     def load_postcodes(codepoint_zip):
         """Code-Point Open as a table: pc_key (postcode without spaces), easting, northing, la_code (the
         postcode's current local authority, as an ONS code)."""
@@ -870,12 +1020,18 @@ def _(build_epc_lookup, fetch_os_product, read_epc_token):
         codepoint = fetch_os_product(CODEPOINT_META_URL, CODEPOINT_FILE_URL,
                                      CODEPOINT_DIR / "codepo_gb.zip", "Code-Point Open")
         problem = None
-        if not EPC_LOOKUP.exists():
+        if not EPC_LOOKUP.exists() or not epc_lookup_current():
             token = read_epc_token()
-            problem = build_epc_lookup(token) if token else (
-                "No EPC lookup yet, and no API token to build it with, so **every pin will be postcode-level**.")
+            if token:
+                problem = build_epc_lookup(token)
+            elif EPC_LOOKUP.exists():
+                problem = ("The EPC lookup is an **older version** without tenure, property type etc., and there is "
+                           "no API token to rebuild it, so only sold homes can be shown.")
+            else:
+                problem = "No EPC lookup yet, and no API token to build it with, so **every pin will be postcode-level**."
         ensure_os_uprn()
         epc_ready = EPC_LOOKUP.exists()
+        homes_ready = epc_ready and epc_lookup_current()
         if epc_ready:
             n, u = duckdb.connect().sql(
                 f"SELECT count(*), count(DISTINCT uprn) FROM '{EPC_LOOKUP}'").fetchall()[0]
@@ -883,7 +1039,10 @@ def _(build_epc_lookup, fetch_os_product, read_epc_token):
                        f"({EPC_LOOKUP.stat().st_size / 1e6:,.0f} MB), and OS Open UPRN.")
         else:
             message = problem or "No EPC lookup available, so every pin will be postcode-level."
-        return {"codepoint": codepoint, "exact": epc_ready and OS_UPRN_PARQUET.exists(), "message": message}
+        if problem and epc_ready:
+            message += " " + problem
+        return {"codepoint": codepoint, "exact": epc_ready and OS_UPRN_PARQUET.exists(),
+                "homes": homes_ready and OS_UPRN_PARQUET.exists(), "message": message}
 
     return load_postcodes, prepare_lookups
 
@@ -1105,8 +1264,11 @@ def _():
 
     ## Address matching
 
-    `selection_filter` turns §1's controls (district, property types, category B) into a SQL filter on `ppd`,
-    which the matching and grouping steps share.
+    `selection_filter` turns §1's controls (local authority, property types, category B) into a SQL filter on
+    `ppd`, which the matching and grouping steps share. The local authority is the one the sale's postcode is in
+    today (`hpi_area`, see *Adjusting prices to today*), not the `district` written on the sale, so that sales and
+    EPC homes are selected the same way and merged councils (Taunton Deane, Aylesbury Vale, …) come under the
+    council that replaced them.
 
     `match_uprns` gives every *distinct sale address* in the selection a **UPRN**, before sales are grouped into
     properties. The UPRN does two jobs: it gives the property's **exact coordinate**, and it is a much better way
@@ -1148,12 +1310,13 @@ def _():
 
 @app.cell(hide_code=True)
 def _():
-    def selection_filter(district, ptypes, include_b):
-        """SQL WHERE clause on `ppd` for §1's selection."""
+    def selection_filter(area_code, ptypes, include_b):
+        """SQL WHERE clause on `ppd` for §1's selection. `area_code` is a local authority's ONS code (matched
+        against the sale's `hpi_area`: its postcode's current local authority) or ALL_EW."""
         types = ", ".join(f"'{t}'" for t in (ptypes or ["D", "S", "T", "F"]))
         where = [f"ptype IN ({types})"]
-        if district != ALL_EW:
-            where.append("district = '" + district.replace("'", "''") + "'")
+        if area_code != ALL_EW:
+            where.append("hpi_area = '" + area_code.replace("'", "''") + "'")
         if not include_b:
             where.append("category = 'A'")
         return " AND ".join(where)
@@ -1365,6 +1528,390 @@ def _():
     mo.md(r"""
     ---
 
+    ## Sales history lookup
+
+    §1's *Years of sales* sets which sales give **prices**. Tenure needs more than that: what happened to a home
+    when it was **first sold** says a lot about who owns it (see *Every home*), and that sale is often years
+    before the window loaded. So `ensure_sales_lookup` builds, once, a table of **every sale since
+    `SALES_FROM_YEAR` (2007, the year before EPCs began) matched to its UPRN**, whatever years are loaded:
+
+    1. reads all the Price Paid files from 2007 on (downloading any missing) and groups the sales by address;
+    2. matches the addresses to UPRNs with `match_uprns`, the same matching as §1, one batch of postcode areas
+       at a time to keep memory down;
+    3. writes one row per UPRN to `data/processed/sales_by_uprn.parquet`: number of sales, the **first sale**
+       (date, category A/B, new build or not), the latest sale (date, price, category) and the whole history as
+       text (e.g. `2016: £150,000 (new) → 2022: £182,000`).
+
+    Category B sales are included (they are the ones that show a company or a buy-to-let mortgage). It takes a
+    few minutes and is rebuilt when it is more than 31 days old, so it picks up HM Land Registry's monthly
+    releases. Addresses that can't be matched to a UPRN (about 4% nationally, more for flats) are not in it, so
+    their homes look as if they never sold.
+    """)
+    return
+
+
+@app.function(hide_code=True)
+def ensure_sales_lookup(fetch_price_paid, match_uprns, exact):
+    """Build SALES_LOOKUP (see above) if it is missing or more than 31 days old. Needs the EPC lookup (`exact`).
+    Returns {"ready", "message"}."""
+    fresh = SALES_LOOKUP.exists() and time.time() - SALES_LOOKUP.stat().st_mtime < 31 * 86400
+    if not exact:
+        return {"ready": False, "message": "No sales history lookup (it needs the EPC lookup)."}
+    if not fresh:
+        files = fetch_price_paid(SALES_FROM_YEAR, date.today().year)
+        con = load_sales(files)
+        with mo.status.spinner(title="Building the sales history lookup (one-off, a few minutes)…"):
+            # Every sale, grouped by address (dropping exact repeats).
+            con.execute("""
+                CREATE TABLE addr_sales AS
+                SELECT pc_key, paon, saon, street, regexp_extract(pc_key, '^[A-Z]+') AS area,
+                       list(struct_pack(date, price, category, new_build)) AS sales
+                FROM ppd_nominal GROUP BY ALL
+            """)
+            con.execute("CREATE VIEW ppd AS SELECT * FROM addr_sales")  # what match_uprns reads
+            con.execute("""CREATE TABLE uprn_sales (uprn BIGINT, date DATE, price BIGINT,
+                                                   category VARCHAR, new_build VARCHAR)""")
+            # Batches of postcode areas of up to ~600k addresses each.
+            batches, batch, size = [], [], 0
+            for area, n in con.sql("SELECT area, count(*) FROM addr_sales GROUP BY 1 ORDER BY 1").fetchall():
+                if batch and size + n > 600_000:
+                    batches.append(batch)
+                    batch, size = [], 0
+                batch.append(area)
+                size += n
+            batches.append(batch)
+        with mo.status.progress_bar(total=len(batches), title="Matching every sale since "
+                                    f"{SALES_FROM_YEAR} to a UPRN (one-off)") as bar:
+            for batch in batches:
+                where = "area IN (" + ", ".join(f"'{a}'" for a in batch) + ")"
+                match_uprns(con, where, exact=True)
+                con.execute(f"""
+                    INSERT INTO uprn_sales
+                    SELECT DISTINCT a.uprn, s.date, s.price, s.category, s.new_build
+                    FROM addr_match a JOIN addr_sales x USING (pc_key, paon, saon, street),
+                         unnest(x.sales) AS t(s)
+                    WHERE x.{where}
+                """)
+                bar.update(subtitle=", ".join(batch[:3]) + ("…" if len(batch) > 3 else ""))
+        tmp = SALES_LOOKUP.with_suffix(".parquet.part")
+        con.execute(f"""
+            COPY (
+                SELECT uprn,
+                       count(*)                     AS n_sales_all,
+                       min(date)                    AS first_sale,
+                       arg_min(category, date)      AS first_cat,
+                       arg_min(new_build, date)     AS first_nb,
+                       max(date)                    AS last_sale,
+                       arg_max(price, date)         AS last_price,
+                       arg_max(category, date)      AS last_cat,
+                       string_agg(strftime(date, '%Y') || ': £' || format('{{:,}}', price)
+                                  || CASE WHEN new_build = 'Y' THEN ' (new)' ELSE '' END
+                                  || CASE WHEN category = 'B' THEN ' [B]' ELSE '' END,
+                                  ' → ' ORDER BY date) AS sale_history_all
+                FROM uprn_sales GROUP BY uprn ORDER BY uprn
+            ) TO '{tmp}' (FORMAT parquet, COMPRESSION zstd)
+        """)
+        tmp.replace(SALES_LOOKUP)
+        con.close()
+    n, last = duckdb.connect().sql(f"SELECT count(*), max(last_sale) FROM '{SALES_LOOKUP}'").fetchall()[0]
+    return {"ready": True,
+            "message": f"Sales history lookup ready: {n:,} properties with a sale since {SALES_FROM_YEAR} "
+                       f"(latest {last:%b %Y}), used for tenure whatever years are loaded."}
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    ---
+
+    ## Every home: the EPC register
+
+    Sales only describe homes that sell. A home also gets an EPC when it is **built or let**, so the register
+    also covers most rented homes: private lets since 2008, and social housing, which landlords certify when they
+    re-let it or survey their stock. `epc_homes` turns the certificates into **one row per home** (per UPRN), and
+    `all_homes` joins that to the sold properties from `properties`.
+
+    **Which homes.** Every UPRN with a certificate in a postcode of the selected local authority (by the
+    postcode's current local authority in Code-Point Open, or the certificate's own `local_authority` for retired
+    postcodes), plus every UPRN that a sale in the selection was matched to.
+
+    **What each home gets, from its certificates:**
+
+    | Column | From |
+    |---|---|
+    | `tenure`, `tenure_date` | The **latest certificate whose tenure is known**, and its date; failing that, inferred from the home's sales (see *Tenure from sales*) |
+    | `tenure_source`, `tenure_desc` | Where the tenure came from (`recorded`, `reason`, `private sale`, `new-build sale B`, `never sold`), and the text saying so in the details box |
+    | `n_sales_all`, `first_sale`, `last_sale`, `sale_history_all` | The home's sales since 2007, from the *Sales history lookup*, whatever years are loaded |
+    | `latest_epc`, `latest_reason`, `n_certs` | Date of the latest certificate, why it was made (sale, private let, social let, new build, …), number of certificates |
+    | `property_type`, `built_form`, `age_band`, `floor_level` | The latest certificate that records each one. `age_band` is the construction age band (`1950-1966`, `before 1900`), or the year for new builds |
+    | `epc_floor_area`, `rooms`, `heated_rooms` | The latest certificate's floor area (15 to 1,000 m²) and numbers of habitable and heated rooms |
+    | `epc_history` | Every certificate in date order, e.g. `2010: Private rent (private let) → 2019: Owner-occupied (sale)` |
+    | `epc_ptype`, `build_year` | The property type in Price Paid's codes (D/S/T/F/O, from property type + built form), and a year for the age band (its middle; 1890 for *before 1900*) used for colouring |
+
+    **Tenure.** Certificates lodged since about 2012 record the tenure directly: *owner-occupied*, *rented
+    (private)*, *rented (social)* or *unknown*. Older certificates have no tenure field, so it is inferred
+    from **why the certificate was made** (`epc_tenure_inferred`): a private let → private rent, a social let →
+    social rent, a marketed sale → owner-occupied. (Where both exist, 95% of marketed-sale certificates say
+    owner-occupied, though some are landlords selling.) New builds are mostly *unknown*: the builder doesn't know
+    who will live there. The rules are SQL macros at the top of `epc_homes`, so they can be changed without
+    rebuilding the lookup.
+
+    **Tenure from sales.** A new build's only certificate is often the builder's, with tenure *unknown*, and
+    nothing forces another one for 10 years: neither its first sale nor a landlord letting it needs a new
+    certificate while that one is valid. Whole estates built in the last decade would be unknown. For homes whose
+    certificates record no tenure, `epc_homes` uses **how the home was first sold since 2007** (from the *Sales
+    history lookup*):
+
+    | Pattern | Tenure given |
+    |---|---|
+    | Latest sale since 2007 was **category A** (a private buyer at market price), new or not | Owner-occupied (inferred) |
+    | Otherwise, first sold **new, category B** (a company, or with a buy-to-let mortgage) | Rented, sector unknown |
+    | A new build **never sold** since, with its certificate over a year older than the latest sales | Rented, sector unknown |
+    | Anything else | Unknown |
+
+    The rules were checked on new builds that were **later** re-certified with a recorded tenure (after a resale
+    or a re-let), grouped by how they were first sold (owner / private rent / social rent):
+
+    | First sale | Wakefield | Leeds |
+    |---|---|---|
+    | New, category A | 73% / 27% / 1% | 64% / 34% / 2% |
+    | New, category B | 13% / 17% / 70% | 20% / 29% / 51% |
+    | Never sold | 8% / 20% / 73% | 14% / 43% / 43% |
+
+    (For homes whose first sale since 2007 was not a new build, the same check gives about 60% owner-occupied,
+    35% private rent and 3 to 5% social rent, so a private resale is a weaker sign of owner-occupation than a
+    private new-build purchase.) So a private purchase is almost never social housing, though a quarter to a
+    third of new-build ones were later let privately (an overstatement: a new let needs a certificate, an owner staying put never does). Category B
+    purchases are mostly housing associations buying a development's affordable homes, and homes never sold are
+    landlord-owned: social housing in Wakefield, split with build-to-rent in Leeds. Those two are therefore
+    *rented, sector unknown* rather than social rent. Change the rules in the `k` and final `SELECT` of
+    `epc_homes`. A sale that couldn't be matched to a UPRN makes a home look never sold, which errs towards
+    *rented* for new flats in particular.
+
+    **How to read it.** A certificate describes the home **on the day it was made**. A home let in 2012 and
+    not certified since may since have been sold to an owner-occupier. Homes that sold *after* their latest tenure
+    certificate (in any year since 2007) are flagged in the details box. And the register misses homes that haven't been sold, let or
+    built since 2008, mostly long-held owner-occupied homes, so **renting looks more common than it is**:
+    compare areas with each other rather than reading the shares as true percentages. (In England the register
+    covers about 71% of homes.) Social homes whose tenants haven't moved since 2008 can also be missing, so
+    social renting can be *under*stated on large, settled estates: in Tower Hamlets the register gives 25% social
+    rent among homes with a known tenure, against about 37% in Census 2021.
+
+    One UPRN occasionally covers more than one dwelling (a house and its annex); `epc_homes` treats each UPRN as
+    one home and takes its latest certificate.
+
+    `all_homes` then gives one row per home: sold properties (with their sale and EPC columns) plus homes not sold
+    in the selection (EPC columns only), filtered by property type and by the year of the latest certificate.
+    Price columns are empty for unsold homes, which is why they show grey when colouring by price.
+    """)
+    return
+
+
+@app.function(hide_code=True)
+def epc_homes(con, area_code, available=True, sales=True):
+    """Fill the temp table `homes_epc`: one row per UPRN (see above) for the local authority `area_code` (an ONS
+    code, or ALL_EW) plus every UPRN in `uprn_info` (run `match_uprns` first). Returns its row count. With
+    `available` False (an older EPC lookup without these columns) the table is left empty. With `sales` (the
+    sales history lookup is ready) tenure is also inferred from each home's sales since 2007."""
+    if not available:
+        con.execute("""
+            CREATE OR REPLACE TEMP TABLE homes_epc (
+                uprn BIGINT, pc_key VARCHAR, postcode VARCHAR, address1 VARCHAR, epc_address VARCHAR,
+                latest_epc DATE, n_certs BIGINT, latest_reason VARCHAR, first_reason VARCHAR, first_epc DATE,
+                property_type VARCHAR, built_form VARCHAR, age_band VARCHAR,
+                floor_level VARCHAR, epc_floor_area DOUBLE, rooms INTEGER, heated_rooms INTEGER,
+                epc_history VARCHAR, epc_ptype VARCHAR, build_year INTEGER, epc_year BIGINT,
+                tenure VARCHAR, tenure_source VARCHAR, tenure_date DATE, tenure_desc VARCHAR,
+                n_sales_all BIGINT, first_sale DATE, last_sale DATE, sale_history_all VARCHAR,
+                easting DOUBLE, northing DOUBLE)
+        """)
+        return 0
+    # Tenure and reason rules (see above): recorded tenure, tenure inferred from the reason, and a short reason.
+    con.execute("""
+        CREATE OR REPLACE MACRO epc_tenure_recorded(t) AS CASE
+            WHEN t LIKE 'owner%' THEN 'Owner-occupied'
+            WHEN t LIKE '%private%' THEN 'Private rent'
+            WHEN t LIKE '%social%' THEN 'Social rent' END
+    """)
+    con.execute("""
+        CREATE OR REPLACE MACRO epc_tenure_inferred(r) AS CASE
+            WHEN r = 'rental (private)' THEN 'Private rent'
+            WHEN r = 'rental (social)' THEN 'Social rent'
+            WHEN r = 'marketed sale' THEN 'Owner-occupied' END
+    """)
+    con.execute("""
+        CREATE OR REPLACE MACRO epc_reason(r) AS CASE
+            WHEN r IS NULL THEN 'reason not stated'
+            WHEN r = 'marketed sale' THEN 'sale'
+            WHEN r IN ('non marketed sale', 'non-marketed sale') THEN 'non-marketed sale'
+            WHEN r = 'rental (private)' THEN 'private let'
+            WHEN r = 'rental (social)' THEN 'social let'
+            WHEN r = 'rental' THEN 'let'
+            WHEN r = 'new dwelling' THEN 'new build'
+            ELSE r END
+    """)
+    epc = f"read_parquet('{EPC_LOOKUP}')"
+    if area_code == ALL_EW:
+        uprn_filter = "TRUE"
+    else:
+        code = area_code.replace("'", "''")
+        con.execute(f"""
+            CREATE OR REPLACE TEMP TABLE area_uprns AS
+            SELECT DISTINCT uprn FROM {epc}
+            WHERE replace(postcode, ' ', '') IN (SELECT pc_key FROM pc_la WHERE la_code = '{code}')
+               OR (la_code = '{code}' AND replace(postcode, ' ', '') NOT IN (SELECT pc_key FROM pc_la))
+            UNION SELECT uprn FROM uprn_info
+        """)
+        uprn_filter = "uprn IN (SELECT uprn FROM area_uprns)"
+    sales_ok = bool(sales and SALES_LOOKUP.exists())
+    sales_src = (f"read_parquet('{SALES_LOOKUP}')" if sales_ok else
+                 "(SELECT NULL::BIGINT AS uprn, NULL::BIGINT AS n_sales_all, NULL::DATE AS first_sale, "
+                 "NULL::VARCHAR AS first_cat, NULL::VARCHAR AS first_nb, NULL::DATE AS last_sale, "
+                 "NULL::BIGINT AS last_price, NULL::VARCHAR AS last_cat, NULL::VARCHAR AS sale_history_all "
+                 "WHERE FALSE)")
+    con.execute(f"""
+        CREATE OR REPLACE TEMP TABLE homes_epc AS
+        WITH c AS (  -- one certificate per home per day
+            SELECT *, replace(postcode, ' ', '') AS pc_key,
+                   epc_tenure_recorded(tenure_raw) AS t_rec,
+                   coalesce(epc_tenure_recorded(tenure_raw), epc_tenure_inferred(reason_raw)) AS t,
+                   epc_reason(reason_raw) AS reason
+            FROM {epc}
+            WHERE {uprn_filter} AND lodged IS NOT NULL
+            QUALIFY row_number() OVER (PARTITION BY uprn, lodged
+                                       ORDER BY tenure_raw NULLS LAST, floor_area NULLS LAST) = 1
+        ),
+        h AS (
+            SELECT uprn,
+                   arg_max(pc_key, lodged)   AS pc_key,
+                   arg_max(postcode, lodged) AS postcode,
+                   arg_max(address1, lodged) AS address1,
+                   arg_max(concat_ws(', ', nullif(address1, ''), nullif(address2, ''), nullif(address3, '')),
+                           lodged)           AS epc_address,
+                   max(lodged)               AS latest_epc,
+                   count(*)                  AS n_certs,
+                   arg_max(reason, lodged)   AS latest_reason,
+                   arg_min(reason, lodged)   AS first_reason,
+                   min(lodged)               AS first_epc,
+                   arg_max(t, lodged) FILTER (WHERE t IS NOT NULL)             AS tenure,
+                   arg_max(t_rec IS NULL, lodged) FILTER (WHERE t IS NOT NULL) AS tenure_inferred,
+                   max(lodged) FILTER (WHERE t IS NOT NULL)                    AS tenure_date,
+                   arg_max(property_type, lodged) FILTER (WHERE property_type IS NOT NULL) AS property_type,
+                   arg_max(built_form, lodged) FILTER (WHERE built_form IS NOT NULL)       AS built_form,
+                   arg_max(age_band, lodged) FILTER (WHERE age_band IS NOT NULL)           AS age_band,
+                   arg_max(floor_level, lodged) FILTER (WHERE floor_level IS NOT NULL)     AS floor_level,
+                   arg_max(floor_area, lodged) FILTER (WHERE floor_area BETWEEN 15 AND 1000) AS epc_floor_area,
+                   arg_max(rooms, lodged) FILTER (WHERE rooms BETWEEN 1 AND 50)              AS rooms,
+                   arg_max(heated_rooms, lodged) FILTER (WHERE heated_rooms BETWEEN 0 AND 50) AS heated_rooms,
+                   string_agg(strftime(lodged, '%Y') || ': ' || coalesce(t, 'tenure unknown')
+                              || ' (' || reason || ')', ' → ' ORDER BY lodged) AS epc_history
+            FROM c GROUP BY uprn
+        )
+        , s AS (  -- each home's sales since SALES_FROM_YEAR (none if the lookup isn't ready)
+            SELECT * FROM {sales_src}
+        ),
+        k AS (  -- tenure: from the certificates, else from the sales (see "Tenure from sales" above)
+            SELECT h.* EXCLUDE (tenure, tenure_inferred, tenure_date),
+                   s.n_sales_all, s.first_sale, s.first_cat, s.first_nb, s.last_sale, s.last_cat,
+                   s.sale_history_all,
+                   CASE WHEN h.tenure IS NOT NULL AND NOT h.tenure_inferred THEN 'recorded'
+                        WHEN h.tenure IS NOT NULL THEN 'reason'
+                        WHEN s.last_cat = 'A' THEN 'private sale'
+                        WHEN s.first_nb = 'Y' AND s.first_cat = 'B' THEN 'new-build sale B'
+                        WHEN {sales_ok} AND s.uprn IS NULL AND h.first_reason = 'new build'
+                             AND h.first_epc < (SELECT max(last_sale) FROM {sales_src}) - INTERVAL 1 YEAR
+                             THEN 'never sold'
+                   END AS tenure_source,
+                   h.tenure AS epc_tenure, h.tenure_date AS epc_tenure_date
+            FROM h LEFT JOIN s USING (uprn)
+        )
+        SELECT k.* EXCLUDE (epc_tenure, epc_tenure_date, first_cat, first_nb, last_cat),
+               CASE WHEN tenure_source IN ('recorded', 'reason') THEN epc_tenure
+                    WHEN tenure_source = 'private sale' THEN 'Owner-occupied'
+                    WHEN tenure_source IN ('new-build sale B', 'never sold') THEN 'Rented, sector unknown'
+               END AS tenure,
+               CASE WHEN tenure_source IN ('recorded', 'reason') THEN epc_tenure_date
+                    WHEN tenure_source = 'private sale' THEN last_sale
+                    WHEN tenure_source = 'new-build sale B' THEN first_sale
+                    WHEN tenure_source = 'never sold' THEN first_epc END AS tenure_date,
+               -- the details-box text for tenure: what it is and where it came from
+               CASE tenure_source
+                    WHEN 'recorded' THEN epc_tenure || ' (EPC of ' || year(epc_tenure_date) || ')'
+                    WHEN 'reason' THEN epc_tenure || ' (EPC of ' || year(epc_tenure_date)
+                                       || ', inferred from why it was made)'
+                    WHEN 'private sale' THEN 'Owner-occupied (inferred: bought '
+                                       || CASE WHEN first_nb = 'Y' AND n_sales_all = 1 THEN 'new ' ELSE '' END
+                                       || 'by a private buyer in ' || year(last_sale) || '; could be a landlord)'
+                    WHEN 'new-build sale B' THEN 'Rented, sector unknown (inferred: bought new in '
+                                       || year(first_sale) || ' by a company, often a housing association, or '
+                                       || 'with a buy-to-let mortgage)'
+                    WHEN 'never sold' THEN 'Rented, sector unknown (inferred: built ' || year(first_epc)
+                                       || ' and not sold since; social or build-to-rent)'
+               END || CASE WHEN tenure_source IN ('recorded', 'reason') AND last_sale > epc_tenure_date
+                           THEN '. Sold in ' || year(last_sale) || ', since then: may have changed' ELSE '' END
+               AS tenure_desc,
+               CASE WHEN property_type IN ('Flat', 'Maisonette') THEN 'F'
+                    WHEN property_type IN ('House', 'Bungalow') THEN
+                        CASE WHEN built_form = 'Detached' THEN 'D'
+                             WHEN built_form = 'Semi-Detached' THEN 'S'
+                             WHEN built_form ILIKE '%terrace%' THEN 'T'
+                             ELSE 'O' END
+                    ELSE 'O' END AS epc_ptype,
+               CASE WHEN age_band LIKE 'before%' THEN 1890
+                    WHEN regexp_full_match(age_band, '\\d{{4}}-\\d{{4}}')
+                         THEN (left(age_band, 4)::INTEGER + right(age_band, 4)::INTEGER) // 2
+                    WHEN regexp_full_match(age_band, '\\d{{4}} onwards') THEN left(age_band, 4)::INTEGER + 2
+                    WHEN regexp_full_match(age_band, '\\d{{4}}') AND age_band::INTEGER BETWEEN 1700 AND 2100
+                         THEN age_band::INTEGER
+               END AS build_year,
+               year(latest_epc) AS epc_year,
+               u.easting, u.northing
+        FROM k LEFT JOIN read_parquet('{OS_UPRN_PARQUET}') u USING (uprn)
+    """)
+    return con.sql("SELECT count(*) FROM homes_epc").fetchall()[0][0]
+
+
+@app.function(hide_code=True)
+def all_homes(con, props, ptypes, min_epc_year, sold_only):
+    """One row per home: the sold properties `props` joined to `homes_epc` by UPRN, plus (unless `sold_only`)
+    the homes not sold in the selection, of property types `ptypes` and with a certificate since `min_epc_year`."""
+    types = ", ".join(f"'{t}'" for t in (ptypes or ["D", "S", "T", "F"]))
+    keep = "sold" if sold_only else f"sold OR (epc_ptype IN ({types}) AND epc_year >= {int(min_epc_year)})"
+    con.register("_props", props.to_arrow())
+    try:
+        return pl.from_arrow(con.sql(
+            f"""
+            SELECT * FROM (
+                SELECT p.prop_key IS NOT NULL                AS sold,
+                       coalesce(p.prop_key, 'U' || h.uprn)  AS prop_key,
+                       coalesce(p.uprn, h.uprn)             AS uprn,
+                       coalesce(p.pc_key, h.pc_key)         AS pc_key,
+                       coalesce(p.postcode, h.postcode)     AS postcode,
+                       coalesce(p.paon, upper(h.address1))  AS paon,
+                       coalesce(p.saon, '')                 AS saon,
+                       coalesce(p.street, '')               AS street,
+                       p.town, h.epc_address,
+                       coalesce(p.ptype, h.epc_ptype)       AS ptype,
+                       p.tenure AS lease, p.new_build, p.latest_price, p.latest_adj_price,
+                       p.floor_area AS sale_floor_area, p.floor_area_epc_date, p.hpi_match, p.hpi_series,
+                       p.latest_date, coalesce(p.n_sales, 0) AS n_sales, p.history, p.price_m2, p.adj_price_m2,
+                       coalesce(h.epc_floor_area, p.floor_area) AS floor_area,
+                       coalesce(p.u_easting, h.easting)     AS u_easting,
+                       coalesce(p.u_northing, h.northing)   AS u_northing,
+                       h.* EXCLUDE (uprn, pc_key, postcode, address1, epc_address, easting, northing)
+                FROM _props p FULL JOIN homes_epc h ON p.uprn = h.uprn
+            ) WHERE {keep}
+            """
+        ).to_arrow_table())
+    finally:
+        con.unregister("_props")
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    ---
+
     ## Coordinates and spreading
 
     `locate` gives every property a position in British National Grid `(easting, northing)` **metres**:
@@ -1446,14 +1993,17 @@ def _():
        zooms: the browser sends it as Ctrl + scroll.)
     2. **No tilting or rotating.** Right-drag and Ctrl-drag, which would tilt and rotate the map, are switched off,
        and so is the compass button. Drag to pan.
-    3. **No side panel on click.** Clicking a point does nothing; hover shows its details.
-    4. **The hover box stays inside the map.** Near the right or bottom edge it opens to the left of or above the
+    3. **No side panel on click.** lonboard's panel of the clicked point's data is switched off.
+    4. **The details box stays inside the map.** Near the right or bottom edge it opens to the left of or above the
        cursor instead of running off the map.
+    5. **Details on click, not hover.** Clicking a point shows its details box, in the same place relative to the
+       cursor that a hover box would have. It stays until the next click (on another point, or on empty map to
+       close it), a drag, a zoom or Esc. Points still light up on hover, to show what a click would pick.
 
-    lonboard has no settings for 1, 2 and 4, so `new_map` uses a small subclass of its `Map` (`_RuledMap`). Its
+    lonboard has no settings for 1, 2, 4 and 5, so `new_map` uses a small subclass of its `Map` (`_RuledMap`). Its
     browser code is lonboard's own, plus a few lines (`_MAP_RULES_JS`) that run on each map once it is drawn: they
-    stop plain scrolls and right/Ctrl-drags from reaching the map, and move the hover box back
-    inside the map whenever it would spill over. If a lonboard upgrade changes its code so the rules can't be
+    stop plain scrolls and right/Ctrl-drags from reaching the map, move the hover box back inside the map
+    whenever it would spill over, keep it hidden, and on a click show a copy of it that stays put. If a lonboard upgrade changes its code so the rules can't be
     attached, `new_map` falls back to a plain lonboard map with a warning, and the rules need updating.
     """)
     return
@@ -1502,12 +2052,38 @@ def _():
         tip.dataset.placed = `translate(${nx}px, ${ny}px)`;
         tip.style.transform = tip.dataset.placed;
       };
+      const isTip = (n) => n.classList && (n.classList.contains("deck-tooltip") || n.classList.contains("lonboard-tooltip"));
       new MutationObserver((records) => {
         for (const r of records) {
-          const c = r.target.classList;  // deck.gl's tooltip; lonboard renames it "lonboard-tooltip"
-          if (c && (c.contains("deck-tooltip") || c.contains("lonboard-tooltip"))) placeTooltip(r.target);
+          const t = r.target;  // deck.gl's tooltip; lonboard renames it "lonboard-tooltip"
+          if (!isTip(t) || t.dataset.pinned) continue;
+          placeTooltip(t);
+          // 5. ... and keep the live hover box invisible: it is only shown, as a copy, on click (below).
+          if (t.style.visibility !== "hidden") t.style.visibility = "hidden";
         }
       }).observe(el, { subtree: true, attributes: true, attributeFilter: ["style"] });
+
+      // 5. Details on click, not hover: a click on a point shows a copy of the (hidden) hover box exactly where it
+      // would have appeared, and it stays until the next click, a drag, a zoom or Esc.
+      let pinned = null, down = null;
+      const unpin = () => { if (pinned) { pinned.remove(); pinned = null; } };
+      el.addEventListener("pointerdown", (e) => { down = [e.clientX, e.clientY]; }, { capture: true });
+      el.addEventListener("pointermove", (e) => {
+        if (e.buttons && down && Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 5) unpin();
+      }, { capture: true });
+      el.addEventListener("wheel", (e) => { if (e.metaKey || e.ctrlKey) unpin(); }, { capture: true });
+      document.addEventListener("keydown", (e) => { if (e.key === "Escape") unpin(); });
+      el.addEventListener("click", (e) => {
+        if (down && Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 5) return;  // that was a drag
+        unpin();
+        const tip = [...el.querySelectorAll(".deck-tooltip, .lonboard-tooltip")].find((t) => !t.dataset.pinned);
+        if (!tip || tip.style.display === "none" || !tip.textContent.trim()) return;  // clicked empty map
+        placeTooltip(tip);
+        pinned = tip.cloneNode(true);
+        pinned.dataset.pinned = "1";
+        pinned.style.visibility = "visible";
+        tip.parentElement.appendChild(pinned);
+      }, { capture: true });
     }
     """
 
@@ -1544,7 +2120,7 @@ def _():
 
     def new_map(layers, view_state=None, height=700):
         """A lonboard map that follows the map rules: cmd/ctrl + scroll to zoom, no tilt/rotate, no click side
-        panel, hover box kept inside the map. Use this for every map in the notebook."""
+        panel, details box on click, kept inside the map. Use this for every map in the notebook."""
         if _ruled_esm is None:
             print("⚠️ Couldn't attach the map rules to this lonboard version; using a plain lonboard map.")
         # Fresh controls for each map (lonboard's defaults are shared between maps), without the compass.
@@ -1565,18 +2141,32 @@ def _():
 
     ## Drawing the map
 
-    `price_map` returns a legend and a [lonboard](https://developmentseed.org/lonboard/) map of the located
-    properties.
+    `homes_map` draws the located homes (from `all_homes`) on §1's [lonboard](https://developmentseed.org/lonboard/)
+    map and returns its legend.
 
-    - **Hover text.** lonboard's tooltip shows every column of the table, labelled by its column name, so the
-      properties are turned into readable columns first: address, latest sale price and its HPI-adjusted value,
-      year of sale, property type, tenure, new build, sales in the loaded years, sale history, floor area at the
-      latest sale (with the year of the EPC it came from), £/m² as paid and adjusted, and whether the location is exact.
-    - **Colour.** A viridis-like ramp over log₁₀ of whatever §1's *Colour by* chooses (a `properties` column:
-      `latest_adj_price`, `latest_price`, `adj_price_m2` or `price_m2`), clipped to the 2nd–98th percentile of the
-      pins that have a value, so a few very expensive homes don't wash out everything else. Pins without a value
-      (no usable floor area, when colouring by £/m²) are grey, and the legend says what share they are.
-    - **Starting view.** Zoomed to where most of the pins are. A handful of rows in the raw data have a postcode
+    - **One map, updated in place.** The map is made once (`homes_view`) and each change of control swaps its
+      layer, rather than drawing a new map. Each map uses two WebGL contexts (one for the basemap, one for the
+      pins), browsers allow only about 16 per page, and old maps aren't released straight away, so redrawing
+      the map on every change made the browser drop the oldest context after a few changes. That was often the
+      live map's basemap, which then disappeared and left the pins on white.
+
+    - **Details box** (on click, see *Map rules*). lonboard's tooltip shows every column of the table, labelled by its column name, so the
+      homes are turned into readable columns first: address; tenure from the EPC register (with the year of
+      the certificate, whether it was inferred, and a warning if the home has sold since); the home (EPC property
+      type, built form, floor level), its age band, floor area and rooms; the EPC history; then, for homes sold
+      in the loaded years, the latest sale price and its HPI-adjusted value, Price Paid property type, freehold or
+      leasehold, new build, sale history, floor area at the sale, £/m²; and whether the location is exact.
+    - **Colour** (`COLOUR_OPTIONS`, chosen in §1's *Colour by*):
+      - *categories* (tenure; property type folded into three groups): three colours from a palette checked for
+        colour-blind separation on a map, where every colour sits next to every other. Three is the most that
+        stay distinguishable for all readers, which is why property type is folded to detached/semi, terraced,
+        and flats. Unknown is grey. The legend gives each category's count and share of the pins;
+      - *numbers* (prices, £/m², floor area, rooms, age, year of the latest EPC): a viridis-like ramp, on a log
+        scale for prices, £/m² and floor area, clipped to the 2nd–98th percentile of the pins that have a value,
+        so a few extreme homes don't wash out everything else. Pins without a value (homes not sold in the loaded
+        years, when colouring by price) are grey, and the legend says what share they are.
+    - **View.** Zoomed to where most of the pins are whenever the set of homes changes (area or filters), and left
+      where you put it when only the colour or spreading changes. A handful of rows in the raw data have a postcode
       far from the rest of their district, so it fits the 1st–99th percentile box rather than the full extent (the
       stray pins are still there if you zoom out).
     """)
@@ -1584,61 +2174,151 @@ def _():
 
 
 @app.cell(hide_code=True)
-def _(new_map):
-    def price_map(located, ref_label, colour_by="latest_adj_price", colour_label=None):
-        """(legend, map) for the located properties, coloured by the `colour_by` column of `properties`:
-        latest_adj_price, latest_price, adj_price_m2 or price_m2. `ref_label` is the HPI reference month (e.g.
-        "Sep 2026"); `colour_label` names the colour in the legend. Pins without a value are drawn grey."""
+def _():
+    # What "Colour by" can show: column of `all_homes` -> (kind, log scale, how to print a value).
+    COLOUR_OPTIONS = {
+        "tenure":           ("category", None, None),
+        "ptype_group":      ("category", None, None),
+        "latest_adj_price": ("number", True, "£{:,.0f}"),
+        "latest_price":     ("number", True, "£{:,.0f}"),
+        "adj_price_m2":     ("number", True, "£{:,.0f}"),
+        "price_m2":         ("number", True, "£{:,.0f}"),
+        "floor_area":       ("number", True, "{:,.0f} m²"),
+        "rooms":            ("number", False, "{:.0f} rooms"),
+        "build_year":       ("number", False, "{:.0f}"),
+        "epc_year":         ("number", False, "{:.0f}"),
+    }
+    # Category colours (validated for colour-blind separation, all pairs) and grey for unknown.
+    CATEGORY_COLOURS = {
+        "tenure": {"Owner-occupied": (42, 120, 214), "Private rent": (235, 104, 52), "Social rent": (27, 175, 122),
+                   "Rented, sector unknown": (95, 95, 95)},  # dark grey: rented, but not which kind
+        "ptype_group": {"Detached or semi": (42, 120, 214), "Terraced": (235, 104, 52),
+                        "Flat or maisonette": (27, 175, 122)},
+    }
+    GREY = (175, 175, 175)  # unknown
+
+
+    def homes_map(the_map, located, ref_label, years_label, colour_by="tenure", colour_label=None, refit=True):
+        """Draw the located homes (`all_homes` then `locate`) on `the_map` (made once by `new_map`; see *Drawing
+        the map*), coloured by `colour_by`, a key of COLOUR_OPTIONS, and return the legend. `ref_label` is the
+        HPI reference month (e.g. "Sep 2026"), `years_label` the years of sales loaded (e.g. "2023–2025");
+        `colour_label` names the colour in the legend. With `refit` the view moves to fit the pins."""
         type_names = {"D": "Detached", "S": "Semi-detached", "T": "Terraced",
                       "F": "Flat/maisonette", "O": "Other"}
-        tenure_names = {"F": "Freehold", "L": "Leasehold"}
+        lease_names = {"F": "Freehold", "L": "Leasehold"}
 
-        # Human-readable columns: lonboard's hover tooltip shows every column, labelled by its name.
+        def money(col):
+            return pl.Series([f"£{v:,.0f}" if v is not None else "" for v in located[col]])
+
+        sold = pl.col("sold")
+        sale_address = pl.concat_str(
+            [pl.col("saon").str.to_titlecase(), pl.col("paon").str.to_titlecase(),
+             pl.col("street").str.to_titlecase(), pl.col("town").str.to_titlecase(), pl.col("postcode")],
+            separator=", ", ignore_nulls=True,
+        ).str.replace_all(r"(, ){2,}", ", ").str.replace_all(r"^, |, $", "")
         t = located.with_columns(
-            address=pl.concat_str(
-                [pl.col("saon").str.to_titlecase(), pl.col("paon").str.to_titlecase(),
-                 pl.col("street").str.to_titlecase(), pl.col("town").str.to_titlecase(),
-                 pl.col("postcode")],
-                separator=", ", ignore_nulls=True,
-            ).str.replace_all(r"(, ){2,}", ", ").str.replace_all(r"^, |, $", ""),
+            address=pl.when(sold & pl.col("town").is_not_null()).then(sale_address)
+            .otherwise(pl.concat_str([pl.col("epc_address"), pl.col("postcode")], separator=", ", ignore_nulls=True)),
+            ptype_group=pl.col("ptype").replace_strict(
+                {"D": "Detached or semi", "S": "Detached or semi", "T": "Terraced", "F": "Flat or maisonette"},
+                default=None),
+            year_str=pl.col("tenure_date").dt.year().cast(pl.String),
         )
+        blank = pl.lit("")
         tbl = t.select(
             pl.col("address").alias("Address"),
-            pl.Series("Latest sale price", [f"£{p:,}" for p in t["latest_price"]]),
-            pl.Series(f"At {ref_label} prices (UK HPI)",
-                      [f"£{p:,}" if p is not None else "n/a" for p in t["latest_adj_price"]]),
-            pl.col("latest_date").dt.year().cast(pl.String).alias("Year of sale"),
-            pl.col("ptype").replace_strict(type_names, default="Other").alias("Property type"),
-            pl.col("tenure").replace_strict(tenure_names, default="").alias("Tenure"),
-            pl.when(pl.col("new_build") == "Y").then(pl.lit("Yes")).otherwise(pl.lit("No")).alias("New build"),
-            pl.col("n_sales").alias("Sales in loaded years"),
-            pl.col("history").alias(f"Sale history [at {ref_label} prices]"),
+            pl.col("tenure_desc").fill_null("unknown (no EPC records it, and no sale to infer it from)")
+            .alias("Tenure"),
+            # built form only for houses: for flats the EPC's built form describes the block
+            pl.concat_str([pl.col("property_type"),
+                           pl.when(pl.col("property_type").is_in(["Flat", "Maisonette"])).then(None)
+                           .otherwise(pl.col("built_form")),
+                           pl.lit("floor: ") + pl.col("floor_level")], separator=", ", ignore_nulls=True)
+            .fill_null("").alias("Home (EPC)"),
+            pl.col("age_band").fill_null("").alias("Built"),
             pl.when(pl.col("floor_area").is_not_null())
-            .then(pl.col("floor_area").round(0).cast(pl.Int64).cast(pl.String) + pl.lit(" m² (EPC of ")
+            .then(pl.col("floor_area").round(0).cast(pl.Int64).cast(pl.String) + pl.lit(" m²"))
+            .otherwise(blank).alias("Floor area (latest EPC)"),
+            pl.concat_str([pl.col("rooms").cast(pl.String) + pl.lit(" habitable"),
+                           pl.col("heated_rooms").cast(pl.String) + pl.lit(" heated")],
+                          separator=", ", ignore_nulls=True).fill_null("").alias("Rooms"),
+            pl.when(pl.col("n_certs").is_not_null())
+            .then(pl.col("epc_history") + pl.lit("  [") + pl.col("n_certs").cast(pl.String) + pl.lit(" EPC")
+                  + pl.when(pl.col("n_certs") > 1).then(pl.lit("s")).otherwise(blank) + pl.lit("]"))
+            .otherwise(pl.lit("no EPC found")).alias("EPC history"),
+            # Sale details folded into three rows, so unsold homes don't get a column of blanks.
+            pl.when(sold).then(
+                pl.lit(money("latest_price")) + pl.lit(" in ") + pl.col("latest_date").dt.year().cast(pl.String)
+                + pl.when(pl.col("latest_adj_price").is_not_null())
+                .then(pl.lit(" (") + pl.lit(money("latest_adj_price")) + pl.lit(f" at {ref_label} prices)"))
+                .otherwise(blank)
+                + pl.lit(" · ")
+                + pl.concat_str([pl.col("ptype").replace_strict(type_names, default="Other"),
+                                 pl.col("lease").replace_strict(lease_names, default=None),
+                                 pl.when(pl.col("new_build") == "Y").then(pl.lit("new build"))],
+                                separator=", ", ignore_nulls=True)
+            ).otherwise(pl.lit(f"not sold in {years_label}")).alias(f"Latest sale in {years_label}"),
+            pl.col("history").fill_null("").alias(f"Sale history [at {ref_label} prices]"),
+            pl.col("sale_history_all").fill_null(f"none found since {SALES_FROM_YEAR}")
+            .alias(f"All sales since {SALES_FROM_YEAR} [B: category B]"),
+            pl.when(pl.col("price_m2").is_not_null())
+            .then(pl.lit(money("price_m2")) + pl.lit(" as paid, ") + pl.lit(money("adj_price_m2"))
+                  + pl.lit(f" at {ref_label} prices (") + pl.col("sale_floor_area").round(0).cast(pl.Int64)
+                  .cast(pl.String) + pl.lit(" m², EPC of ")
                   + pl.col("floor_area_epc_date").dt.year().cast(pl.String) + pl.lit(")"))
-            .otherwise(pl.lit("n/a")).alias("Floor area at sale (from EPC)"),
-            pl.Series("£/m² as paid", [f"£{v:,.0f}" if v is not None else "n/a" for v in t["price_m2"]]),
-            pl.Series(f"£/m² at {ref_label} prices",
-                      [f"£{v:,.0f}" if v is not None else "n/a" for v in t["adj_price_m2"]]),
-            pl.when(pl.col("exact")).then(pl.lit("exact (matched to property ID)"))
+            .otherwise(blank).alias("£/m² at sale"),
+            pl.when(pl.col("exact")).then(pl.lit("exact (property ID)"))
             .otherwise(pl.lit("approx. (postcode level)")).alias("Location"),
         )
 
-        # Colour ramp (viridis-like): log of the chosen value, clipped to p2..p98 of the pins that have one.
-        # Pins without a value (no usable EPC floor area, for £/m²) are grey.
-        stops = np.array([[68, 1, 84], [65, 68, 135], [42, 120, 142],
-                          [34, 168, 132], [122, 209, 81], [253, 231, 37]], dtype=float)
-        vals = located[colour_by].cast(pl.Float64).to_numpy()
-        has = np.isfinite(vals) & (vals > 0)
-        logp = np.full(len(vals), np.nan)
-        logp[has] = np.log10(vals[has])
-        lo, hi = np.percentile(logp[has], [2, 98]) if has.any() else (0, 1)
-        u = np.clip((np.nan_to_num(logp) - lo) / max(hi - lo, 1e-9), 0, 1)
-        x = np.linspace(0, 1, len(stops))
-        rgb = np.stack([np.interp(u, x, stops[:, k]) for k in range(3)], axis=1)
-        colors = np.column_stack([rgb, np.full(len(u), 210)])
-        colors[~has] = [150, 150, 150, 120]
-        colors = colors.astype(np.uint8)
+        kind, log, fmt = COLOUR_OPTIONS[colour_by]
+        n = located.height
+        if kind == "category":
+            palette = CATEGORY_COLOURS[colour_by]
+            labels = t[colour_by].to_list()
+            colors = np.array([[*palette.get(v, GREY), 210 if v in palette else 140] for v in labels], dtype=np.uint8)
+            counts = {k: sum(1 for v in labels if v == k) for k in palette}
+            other = n - sum(counts.values())
+            swatch = ('<span style="display:inline-block;width:10px;height:10px;border-radius:50%;'
+                      'background:rgb({},{},{});vertical-align:middle;margin-right:4px"></span>')
+            items = [(swatch.format(*palette[k]), k, c) for k, c in counts.items()]
+            items.append((swatch.format(*GREY), "Unknown / other", other))
+            legend = mo.md(
+                f'<div style="font-size:0.85em"><b>{colour_label or colour_by}</b><br>'
+                + " &nbsp; ".join(f"{s}{k}: {c:,} ({c / max(n, 1):.0%})" for s, k, c in items)
+                + "</div>"
+            )
+        else:
+            stops = np.array([[68, 1, 84], [65, 68, 135], [42, 120, 142],
+                              [34, 168, 132], [122, 209, 81], [253, 231, 37]], dtype=float)
+            vals = located[colour_by].cast(pl.Float64).to_numpy() if n else np.array([])
+            has = np.isfinite(vals) & ((vals > 0) if log else True)
+            scaled = np.full(len(vals), np.nan)
+            scaled[has] = np.log10(vals[has]) if log else vals[has]
+            lo, hi = np.percentile(scaled[has], [2, 98]) if has.any() else (0, 1)
+            u = np.clip((np.nan_to_num(scaled) - lo) / max(hi - lo, 1e-9), 0, 1)
+            x = np.linspace(0, 1, len(stops))
+            rgb = np.stack([np.interp(u, x, stops[:, k]) for k in range(3)], axis=1)
+            colors = np.column_stack([rgb, np.full(len(u), 210)])
+            colors[~has] = [*GREY, 120]
+            colors = colors.astype(np.uint8)
+            unscale = (lambda v: 10 ** v) if log else (lambda v: v)
+            grad = ", ".join(f"rgb({int(r)},{int(g)},{int(b)})" for r, g, b in stops)
+            missing = (
+                f'<div style="font-size:0.85em;margin-top:2px"><span style="display:inline-block;width:10px;'
+                f'height:10px;border-radius:50%;background:rgb(175,175,175);vertical-align:middle"></span> '
+                f'no value: {(~has).mean():.1%} of pins</div>' if n and (~has).any() else ""
+            )
+            legend = mo.md(
+                f"""
+                <div style="max-width:420px">
+                <div style="height:12px;border-radius:3px;background:linear-gradient(to right,{grad})"></div>
+                <div style="display:flex;justify-content:space-between;font-size:0.85em">
+                <span>{fmt.format(unscale(lo))}</span><span>{colour_label or colour_by}</span><span>{fmt.format(unscale(hi))}</span></div>
+                {missing}
+                </div>
+                """
+            )
 
         gdf = gpd.GeoDataFrame(
             tbl.to_pandas(),
@@ -1653,35 +2333,24 @@ def _(new_map):
             pickable=True, auto_highlight=True,
             highlight_color=[255, 255, 255, 255],
         )
-        # Start zoomed to the 1st-99th percentile box of the pins (see above).
-        view = None
-        if located.height:
+        # Replace the map's layer in place (the map itself, and its WebGL contexts, are kept).
+        the_map.layers = (layer,)
+        # Zoom to the 1st-99th percentile box of the pins (see above).
+        if refit and n:
             x0, x1 = np.percentile(located["lon"].to_numpy(), [1, 99])
             y0, y1 = np.percentile(located["lat"].to_numpy(), [1, 99])
             lat_mid = (y0 + y1) / 2
             span = max(x1 - x0, (y1 - y0) / np.cos(np.radians(lat_mid)), 0.002)
-            view = {
-                "longitude": float((x0 + x1) / 2),
-                "latitude": float(lat_mid),
-                "zoom": float(np.clip(np.log2(650 * 360 / (512 * span)) - 0.3, 3, 17)),
-            }
-        the_map = new_map(layer, view_state=view)
+            from lonboard.view_state import MapViewState
 
-        # A simple legend matching the colour ramp.
-        grad = ", ".join(f"rgb({int(r)},{int(g)},{int(b)})" for r, g, b in stops)
-        legend = mo.md(
-            f"""
-            <div style="max-width:420px">
-            <div style="height:12px;border-radius:3px;background:linear-gradient(to right,{grad})"></div>
-            <div style="display:flex;justify-content:space-between;font-size:0.85em">
-            <span>£{10 ** lo:,.0f}</span><span>{colour_label or colour_by} (latest sale)</span><span>£{10 ** hi:,.0f}</span></div>
-            {f'<div style="font-size:0.85em;margin-top:2px"><span style="display:inline-block;width:10px;height:10px;border-radius:50%;background:rgb(150,150,150);vertical-align:middle"></span> no usable EPC floor area: {(~has).mean():.1%} of pins</div>' if (~has).any() else ""}
-            </div>
-            """
-        )
-        return legend, the_map
+            view = {"longitude": float((x0 + x1) / 2), "latitude": float(lat_mid),
+                    "zoom": float(np.clip(np.log2(650 * 360 / (512 * span)) - 0.3, 3, 17))}
+            # A map already on screen only moves with fly_to; one not yet drawn starts from view_state. Do both.
+            the_map.set_view_state(MapViewState(**view))
+            the_map.fly_to(**view, duration=800)
+        return legend
 
-    return (price_map,)
+    return (homes_map,)
 
 
 @app.cell(hide_code=True)
@@ -1712,8 +2381,7 @@ def _(address_in, con, lookups, postcode_in, props):
 
     _epc_hits = pl.from_arrow(con.sql(
         f"""
-        SELECT e.postcode, e.address1, e.address2, e.address3, e.uprn,
-               e.floor_area, e.lodged, u.easting, u.northing
+        SELECT e.*, u.easting, u.northing
         FROM read_parquet('{EPC_LOOKUP}') e
         LEFT JOIN read_parquet('{OS_UPRN_PARQUET}') u USING (uprn)
         WHERE replace(e.postcode, ' ', '') = replace(upper(?), ' ', '')
@@ -1744,9 +2412,9 @@ def _():
 
     ## Limitations and licences
 
-    **What §1 gives**: one pin per property, with its latest sale price and year, plus its sale history within the
-    years loaded, covering England & Wales: at building-level accuracy for the properties we can match to an EPC,
-    and postcode-level for the rest.
+    **What §1 gives**: one pin per home, sold in the years loaded or in the EPC register, with its tenure, type,
+    size and EPC history, and for sold homes its latest sale price and sale history, covering England & Wales:
+    at building-level accuracy for homes with a UPRN, and postcode-level for sold homes we can't match to one.
 
     **What it isn't (yet)**
 
@@ -1759,6 +2427,13 @@ def _():
       registered (e.g. a house later converted to flats).
     - **Retired postcodes** can't be located at postcode level (<0.5% in the years tested).
     - **Sale prices cover only sales registered with HMLR**, not gifts, right-to-buy discounts, etc.
+    - **The EPC register isn't every home.** It covers about 71% of homes in England: well for rented and newer
+      homes, poorly for owner-occupied homes that haven't been sold since 2008. Homes with neither a sale in the
+      loaded years nor an EPC don't appear at all.
+    - **Tenure is as of the certificate**, which may be years old, and is inferred from why the certificate was
+      made for certificates before about 2012. New builds are mostly *unknown*. Tenure shares overstate renting;
+      use them to compare areas.
+    - **Student halls, HMOs and shared houses** can be one EPC for the whole building or one per room.
     - **Adjusted prices follow the local authority's index**, so faster or slower change within part of a local
       authority isn't captured, and a property that has been extended or renovated since its sale is adjusted as
       if it hadn't changed. The further back the sale, the rougher the estimate. The latest few months of the
