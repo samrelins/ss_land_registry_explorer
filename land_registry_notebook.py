@@ -26,7 +26,9 @@ with app.setup(hide_code=True):
     import shapely
     from dotenv import dotenv_values
     from lonboard import Map, ScatterplotLayer
+    from lonboard.view_state import MapViewState
     from pyproj import Transformer
+    from scipy.spatial import cKDTree
 
     # Where the data lives: all in data/ next to the notebook (see "Paths, downloads and caching" in the Reference).
     ROOT = Path(mo.notebook_dir() or Path.cwd())
@@ -46,6 +48,19 @@ with app.setup(hide_code=True):
     OS_UPRN_PARQUET = PROCESSED / "os_open_uprn.parquet"  # UPRN -> easting, northing
     SALES_LOOKUP = PROCESSED / "sales_by_uprn.parquet"  # every sale since SALES_FROM_YEAR, by UPRN
     SALES_FROM_YEAR = 2007  # the year before EPCs began
+    # Prices: every sale from this year on is loaded (EPCs, and so floor areas, became compulsory for every
+    # sale in October 2008). Fixed rather than a control: see *Load the data*.
+    PRICES_FROM_YEAR = 2008
+    # §1b, filling in prices for homes that haven't sold (see "Filling in prices" in the Reference).
+    IMPUTE_MIN_POSTCODE = 2   # sales of the same type in the postcode needed to use the postcode
+    IMPUTE_K = 10             # nearest sales used otherwise
+    IMPUTE_MIN_K = 3          # ... of which at least this many within IMPUTE_MAX_M
+    IMPUTE_MAX_M = 1000       # metres
+    IMPUTE_HALF_LIFE = 10     # years: a sale this old counts half as much as one this year
+    SOCIAL_BANDS = (0.25, 0.5)  # postcode social-rent shares splitting the three tenure-mix bands
+    SOCIAL_BAND_NAMES = ("under 25%", "25–50%", "50% or more")
+    # How a §1b price was found (price_source), in order of preference.
+    PRICE_SOURCES = ("sale", "postcode", "nearby, same tenure mix", "nearby, any tenure mix", "none")
     EPC_WORK = ROOT / "data" / "tmp" / "epc_build"  # TEMPORARY files while building the EPC lookup
     ENV_FILE = ROOT / ".env"  # holds your EPC_API_TOKEN (git-ignored)
 
@@ -77,12 +92,13 @@ def _():
     recorded **per address** and updated monthly: HM Land Registry's record of every house sale, and the register
     of Energy Performance Certificates (EPCs).
 
-    It is built up one analysis at a time. **§1** puts every sale on a map, one pin per property: the base that
-    later analyses build on.
+    It is built up one analysis at a time. **§1** puts every home on a map, one pin per property, with its sale
+    price where it has sold: the base that later analyses build on. **§1b** fills in a price for the homes that
+    haven't sold, from the sales around them, and maps actual and estimated prices together.
 
     ## How the notebook is laid out
 
-    - **Load the data**, just below: choose which years of sales to load. The first run downloads and prepares
+    - **Load the data**, just below: loads every sale since 2008. The first run downloads and prepares
       everything it needs (a few GB, mostly download time); after that it is fast.
     - **Each analysis** is a short description, one cell of controls, and its outputs.
     - **Reference**, at the bottom: the code behind every step, with an explanation of each, which the
@@ -100,22 +116,27 @@ def _():
 
 @app.cell(hide_code=True)
 def _():
-    years = mo.ui.range_slider(
-        start=1995, stop=date.today().year, step=1, value=(2023, 2025),
-        label="Years of sales", show_value=True, full_width=True, debounce=True,
-    )
-    mo.vstack([
-        mo.md(r"""
+    # Every sale from PRICES_FROM_YEAR to today (see below). Kept as a pair so the cells that print it still work.
+    years = (PRICES_FROM_YEAR, date.today().year)
+    mo.md(rf"""
     ---
 
     # Load the data
 
-    Pick a range of calendar years. Each year is roughly 0.8 to 1 million sales across England and Wales. Years
-    you haven't loaded before are downloaded when you release the slider (about 150 MB each). The current year
-    only has the sales registered so far (HM Land Registry publishes a few weeks behind).
-    """),
-        years,
-    ])
+    **Every sale from {PRICES_FROM_YEAR} to today is loaded**, about 17 million in England and Wales, adjusted to
+    today's prices. {PRICES_FROM_YEAR} is when Energy Performance Certificates became compulsory for every sale, so
+    from then on almost every sold home has a floor area and a £/m². The first run downloads the yearly files
+    (about 150 MB each). The current year only has the sales registered so far (HM Land Registry publishes a few
+    weeks behind).
+
+    **Why so far back, and not a choice of years.** Older sales are noisier once adjusted to today (the price index
+    is for the whole local authority, and homes change), but there are far more of them. On a social-housing estate
+    a short window can leave one sale for twenty homes, where the full window gives five. §1b fills in values for
+    homes that haven't sold from the sales around them, and more sales nearby does more for it than more recent
+    ones. It also gives older sales less weight. Tested in Wakefield: of the homes not sold since {PRICES_FROM_YEAR}
+    in postcodes that are mostly social housing, 72% have a sale in their own postcode in the full window, against
+    49% since 2023.
+    """)
     return (years,)
 
 
@@ -131,7 +152,7 @@ def _(fetch_hpi, load_postcodes, prepare_lookups):
 
 @app.cell(hide_code=True)
 def _(fetch_price_paid, lookups, match_uprns):
-    # Every sale since 2007 by UPRN, for tenure (see "Sales history lookup"): independent of the years loaded.
+    # Every sale since 2007 by UPRN, for tenure (see "Sales history lookup"): from 2007, a year earlier than the prices.
     sales_lookup = ensure_sales_lookup(fetch_price_paid, match_uprns, exact=lookups["exact"])
     return (sales_lookup,)
 
@@ -146,7 +167,7 @@ def _(
     sales_lookup,
     years,
 ):
-    con = load_sales(fetch_price_paid(*years.value))
+    con = load_sales(fetch_price_paid(*years))
     ref_month = load_hpi(con, hpi_file)
     adjust_prices(con, postcodes, ref_month)
     ref_label = ref_month.strftime("%b %Y")  # e.g. "Sep 2026": the month prices are adjusted to
@@ -182,8 +203,8 @@ def _():
 
     # 1. Homes on a map: sales and the EPC register
 
-    **What this does.** Puts one pin on the map for **every home** in a local authority: every home sold in the
-    years you loaded, plus every home in the Energy Performance Certificate (EPC) register. A home needs an EPC
+    **What this does.** Puts one pin on the map for **every home** in a local authority: every home sold
+    since 2008, plus every home in the Energy Performance Certificate (EPC) register. A home needs an EPC
     when it is built, sold or **let**, so the register also covers most rented homes, which rarely appear in the
     sales data. Pins can be coloured by **tenure** (owner-occupied, private rent, social rent), property type,
     size, rooms, age or price. Click a pin to see its address, tenure and the certificate it came from, the
@@ -236,7 +257,7 @@ def _():
     - **Local authority**: as it is today (homes are placed in one by their postcode), or `(ALL ENGLAND &
       WALES)`. A browser can draw a few hundred thousand pins but not millions, so if there are more homes than
       **Maximum pins**, a random sample is drawn.
-    - **Homes shown**: *every home* (sold homes plus the EPC register), or *only homes sold* in the loaded years
+    - **Homes shown**: *every home* (sold homes plus the EPC register), or *only homes sold* since 2008
       (the sales-only view; sold homes still show their EPC details).
     - **Property types**: detached, semi, terraced, flats, other. For sold homes this is the type on the sale;
       for the rest it comes from the EPC (property type and built form). *Other / not recorded* includes park
@@ -247,7 +268,7 @@ def _():
       (only with *only homes sold*: showing every home needs the match, to recognise sold homes in the register).
     - **Spread pins that share a location**: properties on the same spot (a whole postcode centre, or the flats
       in one building) are fanned out a few metres so each keeps its own pin. Untick to see them stacked.
-    - **Unsold homes: only if their latest EPC is from**: leave out homes not sold in the loaded years whose
+    - **Unsold homes: only if their latest EPC is from**: leave out homes not sold since 2008 whose
       latest certificate is older than this year, since their tenure is likelier to be out of date. 2008 keeps all.
     - **Colour by**: what the pin colour shows:
       - *tenure* (the default): owner-occupied, private rent or social rent, from the EPC; for new builds whose
@@ -271,9 +292,10 @@ def _():
     £/m² and floor area (so a £2M house doesn't wash out everything else).
 
     > **Heads-up on size:** the address matching runs over *every* sale in your selection, and *every home*
-    > reads the whole EPC register for the area, not just the pins drawn. A single local authority takes a few
-    > seconds; `(ALL ENGLAND & WALES)` for 2023–25 takes about 45 s and 9 GB of memory for the sales alone, and
-    > much more with every home (about 20 million of them), so use *only homes sold* there.
+    > reads the whole EPC register for the area, not just the pins drawn. A single local authority takes about
+    > ten seconds, most of it reading the 17 million sales since 2008. `(ALL ENGLAND & WALES)` matches all of
+    > them: three years of sales alone took about 45 s and 9 GB of memory, so the full window needs several
+    > times that, more than most laptops have. Work one local authority at a time.
     """),
         mo.accordion({
             "How accurate are the pins?": mo.md(r"""
@@ -305,9 +327,9 @@ def _(con, lookups, ref_label):
         value="CAMBRIDGE" if "CAMBRIDGE" in _areas else next(iter(_areas)),
         label="Local authority", searchable=True,
     )
-    _show_options = {"Every home (EPC register + sales)": "all", "Only homes sold in the loaded years": "sold"}
+    _show_options = {"Every home (EPC register + sales)": "all", "Only homes sold since 2008": "sold"}
     if not lookups["homes"]:
-        _show_options = {"Only homes sold in the loaded years": "sold"}
+        _show_options = {"Only homes sold since 2008": "sold"}
     show = mo.ui.radio(options=_show_options, value=next(iter(_show_options)), label="Homes shown",
                        inline=True)
     ptypes = mo.ui.multiselect(
@@ -416,7 +438,7 @@ def _(
     _sampled = homes.height > max_pins.value
     _drawn = homes.sample(max_pins.value, seed=0) if _sampled else homes
     _located, _n = locate(_drawn, postcodes, spread=spread.value)
-    _years = f"{years.value[0]}–{years.value[1]}" if years.value[0] != years.value[1] else str(years.value[0])
+    _years = f"since {years[0]}"
     # Re-zoom only when the set of homes changes (area, filters), not when the colour or spreading does.
     _refit = map_state.get("homes") is not homes
     map_state["homes"] = homes
@@ -432,7 +454,7 @@ def _(
     _stats = mo.hstack([
         mo.stat(f"{_located.height:,}", label="Homes on the map",
                 caption=f"random sample of {homes.height:,}" if _sampled else "every home selected"),
-        mo.stat(f"{_sold / _pins:.1%}", label=f"Sold in {_years}"),
+        mo.stat(f"{_sold / _pins:.1%}", label=f"Sold {_years}"),
         mo.stat(f"{_ten.get('Owner-occupied', 0) / _known:.0%} · {_ten.get('Private rent', 0) / _known:.0%} · "
                 f"{_ten.get('Social rent', 0) / _known:.0%}",
                 label="Owner · private rent · social rent",
@@ -462,10 +484,9 @@ def _(
 def _(new_map):
     # The §1 map, made once: the cell above swaps its layer on each change, rather than building a new map
     # (each new map takes two of the browser's ~16 WebGL contexts; see *Drawing the map*).
-    from lonboard.view_state import MapViewState as _MapViewState
 
     homes_view = new_map([], height=700,  # starts over England & Wales until the first pins are drawn
-                         view_state=_MapViewState(longitude=-2.0, latitude=52.6, zoom=5.5))
+                         view_state=MapViewState(longitude=-2.0, latitude=52.6, zoom=5.5))
     map_state = {"homes": None}  # the homes last drawn, to tell when to re-zoom
     homes_view
     return homes_view, map_state
@@ -496,8 +517,214 @@ def _():
     - **Big areas make it worse.** LSOAs (about 650 households) often straddle both sides of an estate boundary.
 
     **So:** use this map to look at individual sales, **not** to estimate the typical value of an area or the gaps
-    between areas.
+    between areas. §1b is a first answer: it estimates a value for the homes that haven't sold, so the whole
+    housing stock can be mapped.
     """), kind="warn")
+    return
+
+
+@app.cell(hide_code=True)
+def _(ref_label):
+    p_sales = mo.ui.switch(value=True, label="Actual sales")
+    p_estimates = mo.ui.switch(value=True, label="Estimated values")
+    p_colour = mo.ui.dropdown(
+        options={f"Value at today's prices ({ref_label})": "est_value",
+                 f"£/m² at today's prices ({ref_label})": "est_price_m2",
+                 "How the price was found": "price_source"},
+        value=f"Value at today's prices ({ref_label})", label="Colour by",
+    )
+    mo.vstack([
+        mo.md(rf"""
+    ---
+
+    ## 1b. Filling in prices for homes that haven't sold
+
+    **What this does.** §1 shows prices only for homes that sold, and on estates of social or long-held homes that
+    is a small minority (see the warning above). This section gives **every home** a value at today's prices: its
+    own sale if it has sold since {PRICES_FROM_YEAR}, otherwise an **estimate** from the sales around it. The map
+    shows actual and estimated prices on one colour scale, so the value of the whole housing stock can be seen,
+    not just the part that sells.
+
+    **How a home that hasn't sold is estimated**, using the first rule that applies:
+
+    1. **Same postcode**: at least {IMPUTE_MIN_POSTCODE} sales of the same type (house or flat) in its postcode.
+       Their median £/m² is multiplied by the home's floor area from its EPC.
+    2. **Nearby sales, same tenure mix**: the {IMPUTE_K} nearest sales of the same type in postcodes with a similar
+       share of social housing (under 25%, 25–50%, 50% or more), within {IMPUTE_MAX_M / 1000:g} km. This keeps an
+       estate home from being valued off the private estate next door.
+    3. **Nearby sales, any tenure mix**, where there are too few of those.
+    4. Otherwise **no estimate** (grey).
+
+    Recent sales count more than old ones: a sale from {IMPUTE_HALF_LIFE} years ago counts half as much. Street
+    names were tried and dropped, as estate roads often run across the boundary between two estates. The
+    Reference (*Filling in prices for homes that haven't sold*) explains the rules and the tests behind them, and
+    the check at the end of this section measures how well they do in the selected local authority.
+
+    **How to use it.** This section follows §1's **local authority**, **property types** and **category B**
+    choices (but always shows every home, whatever §1's *Homes shown*), and runs for one local authority at a
+    time. Below:
+
+    - **Actual sales** and **Estimated values**: switch each on and off. Colours keep the same meaning when you
+      do (the scale is fixed over all the area's homes), so switching estimates off shows the sales-only
+      picture, and on shows it "washed" over the whole stock. Homes with no estimate count as estimated values.
+    - **Colour by**: value, £/m², or *how the price was found* (one colour per rule).
+
+    Actual sales have a dark ring (visible once you zoom in), so they stand out from estimates while the colour
+    still shows the price. Click a home for its details: an estimate says how many sales it came from, how far away and from which
+    years, and is marked ≈.
+
+    > **Read estimates as rough.** Tested on homes that did sell in Wakefield, an estimate is typically 10–15%
+    > out, more in estates with no sales of their own. And on estates the only sales are mostly Right to Buy
+    > resales, probably the better homes, so estimates there are more likely too high than too low.
+    """),
+        mo.hstack([p_sales, p_estimates], justify="start", gap=2),
+        p_colour,
+    ])
+    return p_colour, p_estimates, p_sales
+
+
+@app.cell(hide_code=True)
+def _(con, district, lookups, postcodes, props, ptypes, spread):
+    mo.stop(district.value == ALL_EW,
+            mo.callout(mo.md("§1b runs for one local authority at a time: choose one in §1."), kind="info"))
+    mo.stop(not lookups["homes"],
+            mo.callout(mo.md("§1b needs the EPC lookup (see *Load the data*)."), kind="warn"))
+    with mo.status.spinner(title="Estimating prices for homes that haven't sold…"):
+        _homes = all_homes(con, props, ptypes.value, PRICES_FROM_YEAR, sold_only=False)
+        _located, _ = locate(_homes, postcodes, spread=spread.value)
+        imputed = impute_prices(_located, social_shares(con))
+    return (imputed,)
+
+
+@app.cell(hide_code=True)
+def _(imputed):
+    # The "wash": typical £/m² and value from sales alone against every home (sales + estimates), by the
+    # postcode's tenure mix.
+    _bands = {**dict(enumerate(SOCIAL_BAND_NAMES)), -1: "unknown"}
+    _g = (
+        imputed
+        .with_columns(band=pl.col("tenure_band").replace_strict(_bands, default="unknown"))
+        .with_columns(pl.lit("All homes").alias("all"))
+    )
+
+    def _summary(by):
+        return _g.group_by(by).agg(
+            pl.len().alias("Homes"),
+            (pl.col("price_source") == "sale").mean().alias("sold"),
+            pl.col("price_source").is_in(["postcode", "nearby, same tenure mix", "nearby, any tenure mix"])
+            .mean().alias("estimated"),
+            (pl.col("price_source") == "none").mean().alias("none"),
+            pl.col("est_price_m2").filter(pl.col("sold")).median().alias("m2_sales"),
+            pl.col("est_price_m2").median().alias("m2_all"),
+            pl.col("est_value").filter(pl.col("sold")).median().alias("v_sales"),
+            pl.col("est_value").median().alias("v_all"),
+        ).rename({by: "Postcode social rent"})
+
+    _t = pl.concat([_summary("band"), _summary("all")])
+    _order = {k: i for i, k in enumerate([*SOCIAL_BAND_NAMES, "unknown", "All homes"])}
+    _t = _t.sort(pl.col("Postcode social rent").replace_strict(_order, default=9))
+
+    def _m(v):
+        return f"£{v:,.0f}" if v is not None else ""
+
+    def _chg(a, b):
+        return f"{b / a - 1:+.0%}" if a and b else ""
+
+    _rows = "\n".join(
+        f"| {r['Postcode social rent']} | {r['Homes']:,} | {r['sold']:.0%} | {r['estimated']:.0%} | {r['none']:.0%} "
+        f"| {_m(r['m2_sales'])} | {_m(r['m2_all'])} | {_chg(r['m2_sales'], r['m2_all'])} "
+        f"| {_m(r['v_sales'])} | {_m(r['v_all'])} | {_chg(r['v_sales'], r['v_all'])} |"
+        for r in _t.iter_rows(named=True)
+    )
+    wash_table = mo.md(
+        "**Sales alone against every home**, by the postcode's share of social rent. *Median £/m²* and *median "
+        "value* are at today's prices, from the homes that sold, then from every home with a value (sales and "
+        "estimates).\n\n"
+        "| Postcode social rent | Homes | Sold | Estimated | No estimate | Median £/m², sales | Median £/m², all "
+        "| Change | Median value, sales | Median value, all | Change |\n"
+        "|---|---|---|---|---|---|---|---|---|---|---|\n" + _rows
+    )
+    return (wash_table,)
+
+
+@app.cell(hide_code=True)
+def _(
+    SOURCE_LABELS,
+    imputed,
+    p_colour,
+    p_estimates,
+    p_sales,
+    price_state,
+    price_view,
+    prices_map,
+    ref_label,
+):
+    _shown = imputed.filter((pl.col("sold") & p_sales.value) | (~pl.col("sold") & p_estimates.value))
+    _scale = imputed[p_colour.value].drop_nulls().to_numpy() if p_colour.value != "price_source" else None
+    _refit = price_state.get("imputed") is not imputed
+    price_state["imputed"] = imputed
+    _legend = prices_map(price_view, _shown, ref_label, colour_by=p_colour.value,
+                         scale=_scale, refit=_refit)
+    _n = max(imputed.height, 1)
+    _counts = dict(imputed.group_by("price_source").len().iter_rows())
+    _est = sum(_counts.get(k, 0) for k in ("postcode", "nearby, same tenure mix", "nearby, any tenure mix"))
+    mo.vstack([
+        mo.hstack([
+            mo.stat(f"{_shown.height:,}", label="Homes on the map", caption=f"of {imputed.height:,} in the area"),
+            mo.stat(f"{_counts.get('sale', 0) / _n:.0%}", label="Actual sales",
+                    caption=f"sold since {PRICES_FROM_YEAR}"),
+            mo.stat(f"{_est / _n:.0%}", label="Estimated",
+                    caption=" · ".join(f"{_counts.get(k, 0) / _n:.0%} {SOURCE_LABELS[k].split(': ')[1]}"
+                                       for k in ("postcode", "nearby, same tenure mix", "nearby, any tenure mix"))),
+            mo.stat(f"{_counts.get('none', 0) / _n:.1%}", label="No estimate"),
+        ], justify="start", gap=2),
+        _legend,
+    ])
+    return
+
+
+@app.cell(hide_code=True)
+def _(new_map):
+    # The §1b map, made once and updated in place (see *Drawing the map* for why).
+
+    price_view = new_map([], height=700, view_state=MapViewState(longitude=-2.0, latitude=52.6, zoom=5.5))
+    price_state = {"imputed": None}  # the homes last drawn, to tell when to re-zoom
+    price_view
+    return price_state, price_view
+
+
+@app.cell(hide_code=True)
+def _(wash_table):
+    wash_table
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    check_button = mo.ui.run_button(label="Run the check")
+    mo.vstack([
+        mo.md(r"""
+    ### How good are the estimates here?
+
+    The check hides each home that **did** sell and estimates it from the others, once hiding only that home and
+    once hiding every sale in its postcode (like a pocket of homes with no sales). It compares these rules with
+    plain nearest neighbours, the local authority median, and a regression model. *Error* is the typical miss,
+    *bias* the average one (positive = too high). Watch the bias in the **50% or more** social-rent columns: that
+    is where over-valuing estates shows up. It takes up to a minute. See *Checking the estimates* in the
+    Reference.
+    """),
+        check_button,
+    ])
+    return (check_button,)
+
+
+@app.cell(hide_code=True)
+def _(check_button, imputed):
+    mo.stop(not check_button.value, mo.md("*Press the button to run the check.*"))
+    with mo.status.spinner(title="Hiding each sale and estimating it from the others…"):
+        _t = check_imputation(imputed)
+    mo.stop(_t is None, mo.md("Too few sales with a floor area to check."))
+    mo.ui.table(_t, selection=None, pagination=False)
     return
 
 
@@ -517,7 +744,7 @@ def _():
     | Paths, downloads and caching | `download`, `md5sum`, `fetch_os_product`, `fetch_price_paid`, `fetch_hpi` | Load the data |
     | EPC lookup | `build_epc_lookup`, `condense_csv` (the columns kept), `read_epc_token` | Load the data |
     | OS lookups | `ensure_os_uprn`, `load_postcodes`, `prepare_lookups` | Load the data |
-    | Loading the sales | `load_sales` | Load the data, §1 |
+    | Loading the sales | `load_sales` | Load the data, §1, §1b |
     | Adjusting prices to today | `load_hpi`, `adjust_prices` | Load the data, §1 |
     | Address matching | `selection_filter`, `match_uprns` | §1 |
     | One row per property | `properties` | §1 |
@@ -526,6 +753,9 @@ def _():
     | Coordinates and spreading | `locate` | §1 |
     | Map rules | `new_map`: how every map behaves (zoom, no rotate, details on click) | every map |
     | Drawing the map | `homes_map`, `COLOUR_OPTIONS` | §1 |
+    | Filling in prices for homes that haven't sold | `impute_prices` (the rules), `estimate_from_donors`, `price_frame` (tenure-mix bands), `social_shares`; settings `IMPUTE_*` and `SOCIAL_BANDS` in the setup block | §1b |
+    | Checking the estimates | `check_imputation` | §1b |
+    | Drawing the price map | `prices_map` | §1b |
     | Address lookup | (an interactive check of the matching) | checking |
     | Limitations and licences | | everything |
 
@@ -1428,7 +1658,7 @@ def _():
 
     - the **latest** sale price and date (what the pin shows), and that price adjusted to the reference month
       (`latest_adj_price`, with `hpi_match` and `hpi_series` saying how its index was chosen);
-    - the number of sales in the years loaded;
+    - the number of sales since 2008;
     - a short **sale history** string with each adjusted price in brackets, e.g.
       `2019: £250,000 [£318,000] → 2024: £310,000 [£322,000]`;
     - the UPRN and its coordinate from `uprn_info`, where it was matched;
@@ -1530,7 +1760,7 @@ def _():
 
     ## Sales history lookup
 
-    §1's *Years of sales* sets which sales give **prices**. Tenure needs more than that: what happened to a home
+    Prices come from the sales since 2008 (*Load the data*). Tenure needs more than that: what happened to a home
     when it was **first sold** says a lot about who owns it (see *Every home*), and that sale is often years
     before the window loaded. So `ensure_sales_lookup` builds, once, a table of **every sale since
     `SALES_FROM_YEAR` (2007, the year before EPCs began) matched to its UPRN**, whatever years are loaded:
@@ -2185,7 +2415,7 @@ def _():
       homes are turned into readable columns first: address; tenure from the EPC register (with the year of
       the certificate, whether it was inferred, and a warning if the home has sold since); the home (EPC property
       type, built form, floor level), its age band, floor area and rooms; the EPC history; then, for homes sold
-      in the loaded years, the latest sale price and its HPI-adjusted value, Price Paid property type, freehold or
+      since 2008, the latest sale price and its HPI-adjusted value, Price Paid property type, freehold or
       leasehold, new build, sale history, floor area at the sale, £/m²; and whether the location is exact.
     - **Colour** (`COLOUR_OPTIONS`, chosen in §1's *Colour by*):
       - *categories* (tenure; property type folded into three groups): three colours from a palette checked for
@@ -2194,8 +2424,8 @@ def _():
         and flats. Unknown is grey. The legend gives each category's count and share of the pins;
       - *numbers* (prices, £/m², floor area, rooms, age, year of the latest EPC): a viridis-like ramp, on a log
         scale for prices, £/m² and floor area, clipped to the 2nd–98th percentile of the pins that have a value,
-        so a few extreme homes don't wash out everything else. Pins without a value (homes not sold in the loaded
-        years, when colouring by price) are grey, and the legend says what share they are.
+        so a few extreme homes don't wash out everything else. Pins without a value (homes not sold since
+        2008, when colouring by price) are grey, and the legend says what share they are.
     - **View.** Zoomed to where most of the pins are whenever the set of homes changes (area or filters), and left
       where you put it when only the colour or spreading changes. A handful of rows in the raw data have a postcode
       far from the rest of their district, so it fits the 1st–99th percentile box rather than the full extent (the
@@ -2232,7 +2462,7 @@ def _():
     def homes_map(the_map, located, ref_label, years_label, colour_by="tenure", colour_label=None, refit=True):
         """Draw the located homes (`all_homes` then `locate`) on `the_map` (made once by `new_map`; see *Drawing
         the map*), coloured by `colour_by`, a key of COLOUR_OPTIONS, and return the legend. `ref_label` is the
-        HPI reference month (e.g. "Sep 2026"), `years_label` the years of sales loaded (e.g. "2023–2025");
+        HPI reference month (e.g. "Sep 2026"), `years_label` the sales window (e.g. "since 2008");
         `colour_label` names the colour in the legend. With `refit` the view moves to fit the pins."""
         type_names = {"D": "Detached", "S": "Semi-detached", "T": "Terraced",
                       "F": "Flat/maisonette", "O": "Other"}
@@ -2288,7 +2518,7 @@ def _():
                                  pl.col("lease").replace_strict(lease_names, default=None),
                                  pl.when(pl.col("new_build") == "Y").then(pl.lit("new build"))],
                                 separator=", ", ignore_nulls=True)
-            ).otherwise(pl.lit(f"not sold in {years_label}")).alias(f"Latest sale in {years_label}"),
+            ).otherwise(pl.lit(f"not sold {years_label}")).alias(f"Latest sale {years_label}"),
             pl.col("history").fill_null("").alias(f"Sale history [at {ref_label} prices]"),
             pl.col("sale_history_all").fill_null(f"none found since {SALES_FROM_YEAR}")
             .alias(f"All sales since {SALES_FROM_YEAR} [B: category B]"),
@@ -2372,8 +2602,6 @@ def _():
             y0, y1 = np.percentile(located["lat"].to_numpy(), [1, 99])
             lat_mid = (y0 + y1) / 2
             span = max(x1 - x0, (y1 - y0) / np.cos(np.radians(lat_mid)), 0.002)
-            from lonboard.view_state import MapViewState
-
             view = {"longitude": float((x0 + x1) / 2), "latitude": float(lat_mid),
                     "zoom": float(np.clip(np.log2(650 * 360 / (512 * span)) - 0.3, 3, 17))}
             # A map already on screen only moves with fly_to; one not yet drawn starts from view_state. Do both.
@@ -2382,6 +2610,565 @@ def _():
         return legend
 
     return (homes_map,)
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    ---
+
+    ## Filling in prices for homes that haven't sold
+
+    §1b gives every home a value at today's prices. A home that has sold since 2008 keeps its own latest sale,
+    adjusted to today (see *Adjusting prices to today*). For the rest, `impute_prices` estimates a **£/m²** from
+    sales around it and multiplies it by the home's floor area from its latest EPC. Homes with no floor area (very
+    few: nearly every home in the EPC register has one) get an estimated **price** from the same rules instead.
+
+    **The rules, in order: the first that applies is used** (`price_source`):
+
+    | `price_source` | Rule |
+    |---|---|
+    | `sale` | The home's own latest sale since 2008, adjusted to today. |
+    | `postcode` | At least `IMPUTE_MIN_POSTCODE` (2) sales of the same type (house or flat) in the home's postcode: their weighted median £/m². |
+    | `nearby, same tenure mix` | The `IMPUTE_K` (10) nearest sales of the same type in postcodes in the same **tenure-mix band** as the home's. At least `IMPUTE_MIN_K` (3) of them must lie within `IMPUTE_MAX_M` (1 km). |
+    | `nearby, any tenure mix` | The same, from any postcode, where there are too few in the same band. |
+    | `none` | Fewer than 3 sales of the same type within 1 km: no estimate (grey on the map). |
+
+    - **Type.** Houses (including bungalows) and flats (including maisonettes) are kept apart, since a flat's £/m²
+      is not a house's. The type is the sale's for sold homes, the EPC's otherwise.
+    - **Tenure-mix band.** The postcode's share of social-rent homes among the EPC homes whose tenure is known
+      (`social_share`): under 25%, 25–50%, or 50% or more (`SOCIAL_BANDS`). Where a postcode has fewer than 3 homes
+      with a known tenure, the share is taken over the 15 nearest homes with one (within 500 m).
+    - **Weights.** Each sale counts `0.5 ^ (age / IMPUTE_HALF_LIFE)`, where age is in years before the latest
+      sale in the data: a sale from 10 years ago counts half as much as one from this year, and one from 2008
+      about a third as much. Within a group, the weighted median is the price at which half the weight is above
+      and half below.
+    - **Which sales count.** Category A sales only, unless §1 includes category B, and only those with a £/m²
+      between £100 and £30,000, which leaves out the few with a mistyped floor area.
+
+    **Why these rules.** They were chosen by hiding each sale in Wakefield and estimating it from the others (the
+    check at the end of §1b repeats this for any local authority):
+
+    - **Street names were tried and dropped.** Estate roads are long and often run across the boundary between
+      two estates, so one sale on the street can come from the wrong side. Where the street and the nearest sales
+      disagreed by more than 20%, the street's estimate was typically 22% out, against 18.5% for the postcode or
+      the nearest sales. A postcode covers about 15 homes and rarely spans a boundary.
+    - **Averages over large areas overstate estates the most.** In postcodes that are mostly social housing,
+      Wakefield's median £/m² (by house or flat) overstated sold homes by 39%, against 7% for the 10 nearest
+      sales and 3% for these rules.
+    - **The tenure-mix band handles estates with no sales of their own.** With every sale in a home's own postcode
+      hidden, the 10 nearest sales overstated homes in mostly social postcodes by 9%, and these rules by 2%, with
+      the same accuracy elsewhere (typically 15% out in both cases).
+    - **A regression model did no better.** Predicting £/m² from the home's size, type, age and its postcode's
+      tenure mix, then adjusting by nearby sales, was about as accurate but under-estimated estates by 2–4%,
+      and is harder to explain. It is kept in the check for comparison.
+
+    Each estimate also records how many sales it used (`n_used`), how far away the furthest was (`used_radius_m`,
+    for the nearby rules) and the years they span (`used_from`, `used_to`), which the details box shows.
+    `estimate_from_donors` does the work for both the estimates and the check; `social_shares` reads each
+    postcode's tenure from `homes_epc`.
+    """)
+    return
+
+
+@app.function(hide_code=True)
+def weighted_median_rows(v, w):
+    """Weighted median of each row of `v` with weights `w` (weight 0 = left out). NaN for rows with no weight."""
+    v = np.where(w > 0, v, np.inf)  # left-out values sort last
+    order = np.argsort(v, axis=1)
+    v = np.take_along_axis(v, order, 1)
+    cw = np.cumsum(np.take_along_axis(w, order, 1), axis=1)
+    total = cw[:, -1]
+    out = v[np.arange(len(v)), np.argmax(cw >= total[:, None] / 2, axis=1)]
+    return np.where(total > 0, out, np.nan)
+
+
+@app.function(hide_code=True)
+def social_shares(con):
+    """Each postcode's homes with a known tenure (owner-occupied, private or social rent) and how many are
+    social rent, from `homes_epc` (run `epc_homes` first)."""
+    return pl.from_arrow(con.sql("""
+        SELECT pc_key,
+               count(*) FILTER (WHERE tenure IN ('Owner-occupied', 'Private rent', 'Social rent')) AS n_known,
+               count(*) FILTER (WHERE tenure = 'Social rent') AS n_social
+        FROM homes_epc WHERE pc_key IS NOT NULL GROUP BY 1
+    """).to_arrow_table())
+
+
+@app.function(hide_code=True)
+def estimate_from_donors(t, d, exclude=None, tiers=("postcode", "band", "any"), k=None):
+    """Estimate a value for each target from the donors (sold homes), by the rules in *Filling in prices*.
+
+    `t` and `d` are dicts of numpy arrays: x, y (metres), pc (postcode), grp (house/flat), band (0-2, -1 unknown),
+    and for donors also val (the value: log £/m² or log price), w (weight) and year. `exclude` leaves out, for
+    each target, the donor that is itself ("self": `t` must be `d`) or every donor in its postcode ("postcode",
+    which also skips the postcode rule): used by the check. `tiers` picks which rules to try, in order.
+    Returns a dict of arrays: est (same scale as val, NaN if none), tier (0 none, 1 postcode, 2 same band,
+    3 any band), n, radius, year_from, year_to."""
+    k = k or IMPUTE_K
+    nt = len(t["x"])
+    out = {"est": np.full(nt, np.nan), "tier": np.zeros(nt, np.int8), "n": np.zeros(nt, np.int32),
+           "radius": np.full(nt, np.nan), "year_from": np.zeros(nt, np.int32), "year_to": np.zeros(nt, np.int32)}
+
+    if "postcode" in tiers and exclude != "postcode":
+        groups = {}
+        for i, key in enumerate(zip(d["pc"], d["grp"])):
+            groups.setdefault(key, []).append(i)
+        tgroups = {}
+        for i, key in enumerate(zip(t["pc"], t["grp"])):
+            if key in groups:
+                tgroups.setdefault(key, []).append(i)
+        for key, ti in tgroups.items():
+            di = np.array(groups[key])
+            ti = np.array(ti)
+            v, w, yr = d["val"][di], d["w"][di], d["year"][di]
+            if exclude == "self":  # each target leaves itself out: one row per target
+                mask = ti[:, None] != di[None, :]
+            else:
+                mask = np.ones((len(ti), len(di)), bool)
+            n = mask.sum(1)
+            ok = n >= IMPUTE_MIN_POSTCODE
+            if not ok.any():
+                continue
+            W = np.where(mask, w[None, :], 0.0)
+            est = weighted_median_rows(np.broadcast_to(v, W.shape), W)
+            sel = ti[ok]
+            out["est"][sel] = est[ok]
+            out["tier"][sel] = 1
+            out["n"][sel] = n[ok]
+            out["year_from"][sel] = np.where(mask, yr[None, :], 9999).min(1)[ok]
+            out["year_to"][sel] = np.where(mask, yr[None, :], 0).max(1)[ok]
+
+    for tier_no, by_band in ((2, True), (3, False)):
+        if ("band" if by_band else "any") not in tiers:
+            continue
+        keys = [(g, b) for g in np.unique(d["grp"]) for b in (range(len(SOCIAL_BAND_NAMES)) if by_band else [None])]
+        for g, b in keys:
+            dsel = (d["grp"] == g) & ((d["band"] == b) if by_band else True)
+            tsel = np.isnan(out["est"]) & (t["grp"] == g) & ((t["band"] == b) if by_band else True)
+            di, ti = np.where(dsel)[0], np.where(tsel)[0]
+            if len(di) == 0 or len(ti) == 0:
+                continue
+            tree = cKDTree(np.column_stack([d["x"][di], d["y"][di]]))
+            pad = 0
+            if exclude == "self":
+                pad = 1
+            elif exclude == "postcode":  # enough extra to skip every donor in the target's own postcode
+                pad = min(int(np.unique(d["pc"][di], return_counts=True)[1].max()), 400)
+            kq = min(k + pad, len(di))
+            for a in range(0, len(ti), 20_000):
+                tc = ti[a:a + 20_000]
+                dist, idx = tree.query(np.column_stack([t["x"][tc], t["y"][tc]]), k=kq,
+                                       distance_upper_bound=IMPUTE_MAX_M)
+                dist, idx = dist.reshape(len(tc), kq), idx.reshape(len(tc), kq)
+                valid = np.isfinite(dist)
+                idx_d = di[np.minimum(idx, len(di) - 1)]  # donor row numbers (clamped where none found)
+                if exclude == "self":
+                    valid &= idx_d != tc[:, None]
+                elif exclude == "postcode":
+                    valid &= d["pc"][idx_d] != t["pc"][tc][:, None]
+                keep = valid & (np.cumsum(valid, axis=1) <= k)
+                n = keep.sum(1)
+                ok = n >= IMPUTE_MIN_K
+                if not ok.any():
+                    continue
+                est = weighted_median_rows(d["val"][idx_d], np.where(keep, d["w"][idx_d], 0.0))
+                yr = d["year"][idx_d]
+                sel = tc[ok]
+                out["est"][sel] = est[ok]
+                out["tier"][sel] = tier_no
+                out["n"][sel] = n[ok]
+                out["radius"][sel] = np.where(keep, dist, 0).max(1)[ok]
+                out["year_from"][sel] = np.where(keep, yr, 9999).min(1)[ok]
+                out["year_to"][sel] = np.where(keep, yr, 0).max(1)[ok]
+    return out
+
+
+@app.function(hide_code=True)
+def price_frame(located, shares):
+    """`located` homes (from `all_homes` then `locate`) with what the estimates need: x, y (the unspread
+    location), type_group (house/flat), social_share and tenure_band (index into SOCIAL_BAND_NAMES, -1 unknown)."""
+    df = (
+        located
+        .with_columns(
+            x=pl.coalesce("u_easting", "pc_e"), y=pl.coalesce("u_northing", "pc_n"),
+            type_group=pl.when(pl.col("ptype") == "F").then(pl.lit("flat")).otherwise(pl.lit("house")),
+        )
+        .join(shares, on="pc_key", how="left")
+        .with_columns(social_share=pl.when(pl.col("n_known") >= 3).then(pl.col("n_social") / pl.col("n_known")))
+        .drop("n_known", "n_social")
+    )
+    # Postcodes with too few known tenures: the share over the 15 nearest homes with one (within 500 m).
+    known = df.filter(pl.col("tenure").is_in(["Owner-occupied", "Private rent", "Social rent"]))
+    share = df["social_share"].to_numpy().astype(float)
+    todo = np.where(np.isnan(share))[0]
+    if known.height and len(todo):
+        tree = cKDTree(known.select("x", "y").to_numpy())
+        is_social = (known["tenure"] == "Social rent").to_numpy().astype(float)
+        kq = min(15, known.height)
+        dist, idx = tree.query(df.select("x", "y").to_numpy()[todo], k=kq, distance_upper_bound=500)
+        dist, idx = dist.reshape(len(todo), kq), idx.reshape(len(todo), kq)
+        ok = np.isfinite(dist)
+        vals = np.where(ok, is_social[np.minimum(idx, known.height - 1)], 0.0)
+        cnt = ok.sum(1)
+        share[todo] = np.where(cnt >= 3, vals.sum(1) / np.maximum(cnt, 1), np.nan)
+    band = np.where(np.isnan(share), -1, np.digitize(np.nan_to_num(share), SOCIAL_BANDS))
+    return df.with_columns(social_share=pl.Series(share, nan_to_null=True), tenure_band=pl.Series(band))
+
+
+@app.function(hide_code=True)
+def donor_arrays(df, value_col, ref_date):
+    """The donors for `estimate_from_donors`: sold homes in `df` (from `price_frame`) with a usable `value_col`
+    (adj_price_m2: £100 to £30,000; latest_adj_price: above 0), with their log value, weight and year."""
+    ok = pl.col("sold") & pl.col("x").is_not_null() & pl.col(value_col).is_not_null()
+    ok = ok & (pl.col(value_col).is_between(100, 30_000) if value_col == "adj_price_m2" else pl.col(value_col) > 0)
+    dd = df.filter(ok)
+    age = (ref_date - dd["latest_date"]).dt.total_days().to_numpy() / 365.25
+    return dd, {
+        "x": dd["x"].to_numpy(), "y": dd["y"].to_numpy(), "pc": dd["pc_key"].to_numpy(),
+        "grp": dd["type_group"].to_numpy(), "band": dd["tenure_band"].to_numpy(),
+        "val": np.log(dd[value_col].cast(pl.Float64).to_numpy()),
+        "w": 0.5 ** (np.maximum(age, 0) / IMPUTE_HALF_LIFE),
+        "year": dd["latest_date"].dt.year().to_numpy(),
+    }
+
+
+@app.function(hide_code=True)
+def target_arrays(df):
+    return {"x": df["x"].to_numpy(), "y": df["y"].to_numpy(), "pc": df["pc_key"].to_numpy(),
+            "grp": df["type_group"].to_numpy(), "band": df["tenure_band"].to_numpy()}
+
+
+@app.function(hide_code=True)
+def impute_prices(located, shares):
+    """Every home in `located` with a value (see *Filling in prices*): price_source, est_value and est_price_m2
+    (at today's prices), n_used, used_radius_m, used_from, used_to, plus the columns from `price_frame`."""
+    df = price_frame(located, shares).with_row_index("_row")
+    ref_date = df.filter(pl.col("sold"))["latest_date"].max() or date.today()
+    n = df.height
+    est_value = np.full(n, np.nan)
+    est_m2 = np.full(n, np.nan)
+    source = np.full(n, "none", dtype=object)
+    n_used = np.zeros(n, np.int32)
+    radius = np.full(n, np.nan)
+    y0 = np.zeros(n, np.int32)
+    y1 = np.zeros(n, np.int32)
+
+    sold = df["sold"].to_numpy()
+    est_value[sold] = df["latest_adj_price"].cast(pl.Float64).to_numpy()[sold]
+    est_m2[sold] = df["adj_price_m2"].cast(pl.Float64).fill_null(np.nan).to_numpy()[sold]
+    source[sold] = "sale"
+    n_used[sold] = 1
+    y0[sold] = y1[sold] = df["latest_date"].dt.year().fill_null(0).to_numpy()[sold]
+
+    unsold = df.filter(~pl.col("sold") & pl.col("x").is_not_null())
+    names = {1: "postcode", 2: "nearby, same tenure mix", 3: "nearby, any tenure mix"}
+    for value_col, targets in (
+        ("adj_price_m2", unsold.filter(pl.col("floor_area").is_not_null())),   # £/m², times the floor area
+        ("latest_adj_price", unsold.filter(pl.col("floor_area").is_null())),  # no floor area: the price itself
+    ):
+        if targets.height == 0:
+            continue
+        _, d = donor_arrays(df, value_col, ref_date)
+        if len(d["x"]) == 0:
+            continue
+        r = estimate_from_donors(target_arrays(targets), d)
+        rows = targets["_row"].to_numpy()
+        got = ~np.isnan(r["est"])
+        rows_got = rows[got]
+        if value_col == "adj_price_m2":
+            est_m2[rows_got] = np.exp(r["est"][got])
+            est_value[rows_got] = est_m2[rows_got] * targets["floor_area"].to_numpy()[got]
+        else:
+            est_value[rows_got] = np.exp(r["est"][got])
+        source[rows_got] = [names[i] for i in r["tier"][got]]
+        n_used[rows_got] = r["n"][got]
+        radius[rows_got] = r["radius"][got]
+        y0[rows_got], y1[rows_got] = r["year_from"][got], r["year_to"][got]
+
+    return df.drop("_row").with_columns(
+        price_source=pl.Series(source, dtype=pl.String),
+        est_value=pl.Series(est_value, nan_to_null=True),
+        est_price_m2=pl.Series(est_m2, nan_to_null=True),
+        n_used=pl.Series(n_used),
+        used_radius_m=pl.Series(radius, nan_to_null=True),
+        used_from=pl.Series(y0),
+        used_to=pl.Series(y1),
+    )
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    ---
+
+    ## Checking the estimates
+
+    `check_imputation` tests the rules on the homes that **did** sell, since those are the only ones whose value
+    is known. Each sold home (with a £/m²) is hidden in turn and estimated from the others, in two ways:
+
+    - **Leave one out**: only the home itself is hidden. This is the usual case for a home that hasn't sold
+      among homes that have.
+    - **Own postcode hidden**: every sale in the home's postcode is hidden, so the postcode rule can't be used.
+      This mimics a pocket of homes with no sales of their own, such as the inside of an estate.
+
+    Methods compared, all on log £/m²:
+
+    - **These rules**, as in *Filling in prices*.
+    - **10 nearest, any tenure mix**: the 10 nearest sales of the same type, ignoring tenure mix. This is the
+      plain "nearest neighbours" approach.
+    - **Local authority median**: the weighted median £/m² of the whole local authority, by house or flat. This is
+      roughly what a naive area average gives.
+    - **Model + nearby adjustment**: a regression of log £/m² on floor area (log), property type, construction
+      era and the postcode's social-rent share, plus the median of the 10 nearest sales' residuals (how far each
+      sat above or below the model). The regression is fitted once on all the sales, so it has seen the hidden
+      sale; the effect is negligible with thousands of sales.
+
+    For each method and tenure-mix band the table gives the **typical error** (the median of the absolute
+    difference, as a percentage of the actual value) and the **bias** (the average difference: positive means the
+    method over-estimates). **Bias in the 50%-or-more band is the number to watch**: a positive bias there means
+    estates are valued too high. Errors over 100% are possible for odd sales, which is why the median is used.
+
+    What the check can't test: the sold homes in mostly social postcodes are mostly Right to Buy resales, probably
+    the better homes on those estates. If the homes that never sold are worth less, every method over-estimates
+    them by an amount no check on sales can measure.
+    """)
+    return
+
+
+@app.function(hide_code=True)
+def check_imputation(imp):
+    """The check described above, on `imp` (from `impute_prices`). Returns a polars table: one row per
+    method and way of hiding, with coverage, typical error and bias overall and by tenure-mix band."""
+    ref_date = imp.filter(pl.col("sold"))["latest_date"].max()
+    dd, d = donor_arrays(imp, "adj_price_m2", ref_date)
+    if len(d["x"]) < 30:
+        return None
+    actual = d["val"]
+    band = d["band"]
+
+    # Model + nearby adjustment: regression on the donors, then the neighbours' residuals.
+    by = dd["build_year"].fill_null(1950).to_numpy()
+    era = np.digitize(by, [1900, 1930, 1950, 1967, 1983, 1996, 2007])
+    share = dd["social_share"].fill_null(np.nan).to_numpy().astype(float)
+    ptype = dd["ptype"].fill_null("O").to_numpy()
+    X = np.column_stack(
+        [np.ones(len(actual)), np.log(dd["floor_area"].fill_null(dd["sale_floor_area"]).fill_null(80).to_numpy()),
+         np.nan_to_num(share), np.isnan(share).astype(float)]
+        + [(ptype == p).astype(float) for p in "STFO"] + [(era == e).astype(float) for e in range(1, 8)]
+    )
+    beta, *_ = np.linalg.lstsq(X, actual, rcond=None)
+    fitted = X @ beta
+    d_res = {**d, "val": actual - fitted}
+
+    # Local authority median by type (weighted), leaving nothing out (one sale barely moves it).
+    la = np.full(len(actual), np.nan)
+    for g in np.unique(d["grp"]):
+        m = d["grp"] == g
+        la[m] = weighted_median_rows(actual[m][None, :], d["w"][m][None, :])[0]
+
+    runs = []
+    for how, excl in (("leave one out", "self"), ("own postcode hidden", "postcode")):
+        runs.append(("These rules", how, estimate_from_donors(d, d, exclude=excl)["est"]))
+        runs.append(("10 nearest, any tenure mix", how, estimate_from_donors(d, d, exclude=excl, tiers=("any",))["est"]))
+        res = estimate_from_donors(d_res, d_res, exclude=excl, tiers=("any",))["est"]
+        runs.append(("Model + nearby adjustment", how, fitted + res))
+    runs.append(("Local authority median", "(nothing hidden)", la))
+
+    def pct(x):
+        if not np.isfinite(x):
+            return ""
+        v = round(100 * (np.exp(x) - 1))
+        return f"{v:+d}%" if v else "0%"
+
+    rows = []
+    for method, how, est in runs:
+        err = est - actual
+        ok = np.isfinite(err)
+        row = {"Method": method, "Hidden": how, "Estimated": f"{ok.mean():.0%}"}
+        for label, m in [("All", np.ones(len(actual), bool))] + [
+                (f"{name} social", band == i) for i, name in enumerate(SOCIAL_BAND_NAMES)]:
+            mm = m & ok
+            row[f"{label}: n"] = int(mm.sum())
+            row[f"{label}: error"] = pct(np.median(np.abs(err[mm]))).lstrip("+") if mm.any() else ""
+            row[f"{label}: bias"] = pct(np.mean(err[mm])) if mm.any() else ""
+        rows.append(row)
+    return pl.DataFrame(rows)
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    ---
+
+    ## Drawing the price map
+
+    `prices_map` draws §1b's homes on its own map (`price_view`, made once and updated in place, like §1's) and
+    returns the legend.
+
+    - **Colour**: value or £/m² on the same viridis-like log ramp as §1. The ramp is stretched over the 2nd–98th
+      percentile of **all** the area's homes with a value (`scale`), not just those shown, so switching estimated
+      homes on and off doesn't change what a colour means. Or *how the price was found*: actual sale (blue), same
+      postcode (green), nearby sales with the same tenure mix (orange), nearby sales with any tenure mix (dark
+      grey), no estimate (light grey).
+    - **Rings**: actual sales are drawn with a dark outline (in metres, so it fades out when zoomed out), so
+      they stand out from estimates while the colour shows the price.
+    - **Details box**: the address, value and £/m² at today's prices, how it was found (for an estimate: how many
+      sales, how far away, which years, and the tenure-mix band), floor area, type, tenure, the postcode's
+      social-rent share, the sale history for sold homes, and whether the location is exact.
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    _NO_VALUE = (175, 175, 175)  # light grey: no estimate
+    SOURCE_COLOURS = {
+        "sale": (42, 120, 214), "postcode": (27, 175, 122), "nearby, same tenure mix": (235, 104, 52),
+        "nearby, any tenure mix": (95, 95, 95),
+    }
+    SOURCE_LABELS = {
+        "sale": "Actual sale", "postcode": "Estimated: same postcode",
+        "nearby, same tenure mix": "Estimated: nearby sales, same tenure mix",
+        "nearby, any tenure mix": "Estimated: nearby sales, any tenure mix", "none": "No estimate",
+    }
+
+
+    def prices_map(the_map, imp, ref_label, colour_by="est_value", outline_sales=True, scale=None, refit=True):
+        """Draw `imp` (from `impute_prices`, located) on `the_map`, coloured by `colour_by` (est_value,
+        est_price_m2 or price_source), and return the legend. `scale`: the values the colour ramp is stretched
+        over (default: those drawn). Actual sales get a dark ring if `outline_sales`."""
+        n = imp.height
+
+        def money(col):
+            return pl.Series([f"£{v:,.0f}" if v is not None else "" for v in imp[col]])
+
+        src = pl.col("price_source")
+        estimated = src.is_in(["postcode", "nearby, same tenure mix", "nearby, any tenure mix"])
+        years = (pl.when(pl.col("used_from") == pl.col("used_to")).then(pl.col("used_from").cast(pl.String))
+                 .otherwise(pl.col("used_from").cast(pl.String) + pl.lit("–") + pl.col("used_to").cast(pl.String)))
+        band = pl.col("tenure_band").replace_strict(dict(enumerate(SOCIAL_BAND_NAMES)), default="unknown")
+        within = pl.lit(", all within ") + ((pl.col("used_radius_m") / 10).round(0) * 10).cast(pl.Int64).cast(pl.String) + pl.lit(" m")
+        how = (
+            pl.when(src == "sale").then(
+                pl.lit("Actual sale in ") + pl.col("latest_date").dt.year().cast(pl.String) + pl.lit(" (")
+                + pl.lit(money("latest_price")) + pl.lit(" as paid), adjusted to today"))
+            .when(src == "postcode").then(
+                pl.lit("Estimated from the ") + pl.col("n_used").cast(pl.String) + pl.lit(" ") + pl.col("type_group")
+                + pl.lit("s sold in ") + pl.col("postcode") + pl.lit(" (") + years + pl.lit(")"))
+            .when(src == "nearby, same tenure mix").then(
+                pl.lit("Estimated from the ") + pl.col("n_used").cast(pl.String) + pl.lit(" nearest ")
+                + pl.col("type_group") + pl.lit(" sales in postcodes with ") + band + pl.lit(" social rent")
+                + within + pl.lit(" (") + years + pl.lit(")"))
+            .when(src == "nearby, any tenure mix").then(
+                pl.lit("Estimated from the ") + pl.col("n_used").cast(pl.String) + pl.lit(" nearest ")
+                + pl.col("type_group") + pl.lit(" sales") + within + pl.lit(" (") + years
+                + pl.lit("); too few nearby in postcodes with a similar tenure mix"))
+            .otherwise(pl.lit("No estimate: fewer than ") + pl.lit(str(IMPUTE_MIN_K)) + pl.lit(" ")
+                       + pl.col("type_group") + pl.lit(f" sales within {IMPUTE_MAX_M:,} m"))
+            + pl.when(estimated & pl.col("est_price_m2").is_not_null())
+            .then(pl.lit(": their weighted median £/m² × this home's floor area"))
+            .when(estimated).then(pl.lit(": their weighted median price (no floor area)"))
+            .otherwise(pl.lit(""))
+        )
+        sale_address = pl.concat_str(
+            [pl.col("saon").str.to_titlecase(), pl.col("paon").str.to_titlecase(),
+             pl.col("street").str.to_titlecase(), pl.col("town").str.to_titlecase(), pl.col("postcode")],
+            separator=", ", ignore_nulls=True,
+        ).str.replace_all(r"(, ){2,}", ", ").str.replace_all(r"^, |, $", "")
+        tbl = imp.select(
+            pl.when(pl.col("sold") & pl.col("town").is_not_null()).then(sale_address)
+            .otherwise(pl.concat_str([pl.col("epc_address"), pl.col("postcode")], separator=", ", ignore_nulls=True))
+            .alias("Address"),
+            pl.when(estimated).then(pl.lit("≈ ") + pl.lit(money("est_value"))).otherwise(pl.lit(money("est_value")))
+            .alias(f"Value at {ref_label} prices"),
+            pl.lit(money("est_price_m2")).alias("£/m²"),
+            how.alias("How"),
+            pl.when(pl.col("floor_area").is_not_null())
+            .then(pl.col("floor_area").round(0).cast(pl.Int64).cast(pl.String) + pl.lit(" m² (latest EPC)"))
+            .otherwise(pl.lit("")).alias("Floor area"),
+            pl.concat_str([pl.col("property_type"), pl.when(pl.col("property_type").is_in(["Flat", "Maisonette"]))
+                           .then(None).otherwise(pl.col("built_form")), pl.col("age_band")],
+                          separator=", ", ignore_nulls=True).fill_null(pl.col("type_group")).alias("Home"),
+            pl.col("tenure_desc").fill_null("unknown").alias("Tenure"),
+            pl.when(pl.col("social_share").is_not_null())
+            .then((pl.col("social_share") * 100).round(0).cast(pl.Int64).cast(pl.String) + pl.lit("% social rent (")
+                  + band + pl.lit(" band)"))
+            .otherwise(pl.lit("unknown")).alias("Postcode tenure mix"),
+            pl.col("history").fill_null("").alias(f"Sale history [at {ref_label} prices]"),
+            pl.when(pl.col("exact")).then(pl.lit("exact (property ID)"))
+            .otherwise(pl.lit("approx. (postcode level)")).alias("Location"),
+        )
+
+        if colour_by == "price_source":
+            labels = imp["price_source"].to_list()
+            colors = np.array([[*SOURCE_COLOURS.get(v, _NO_VALUE), 215 if v in SOURCE_COLOURS else 130] for v in labels],
+                              dtype=np.uint8)
+            swatch = ('<span style="display:inline-block;width:10px;height:10px;border-radius:50%;'
+                      'background:rgb({},{},{});vertical-align:middle;margin-right:4px"></span>')
+            items = [(swatch.format(*SOURCE_COLOURS.get(k, _NO_VALUE)), SOURCE_LABELS[k], labels.count(k))
+                     for k in PRICE_SOURCES]
+            legend = mo.md('<div style="font-size:0.85em"><b>How the price was found</b><br>'
+                           + " &nbsp; ".join(f"{s}{lab}: {c:,} ({c / max(n, 1):.0%})" for s, lab, c in items if c)
+                           + "</div>")
+        else:
+            stops = np.array([[68, 1, 84], [65, 68, 135], [42, 120, 142],
+                              [34, 168, 132], [122, 209, 81], [253, 231, 37]], dtype=float)
+            vals = imp[colour_by].cast(pl.Float64).fill_null(np.nan).to_numpy() if n else np.array([])
+            has = np.isfinite(vals) & (vals > 0)
+            ref_vals = np.asarray(scale if scale is not None else vals[has], dtype=float)
+            ref_vals = ref_vals[np.isfinite(ref_vals) & (ref_vals > 0)]
+            lo, hi = np.percentile(np.log10(ref_vals), [2, 98]) if len(ref_vals) else (0, 1)
+            u = np.clip((np.log10(np.where(has, vals, 1)) - lo) / max(hi - lo, 1e-9), 0, 1)
+            x = np.linspace(0, 1, len(stops))
+            rgb = np.stack([np.interp(u, x, stops[:, k]) for k in range(3)], axis=1)
+            colors = np.column_stack([rgb, np.full(len(u), 215)])
+            colors[~has] = [*_NO_VALUE, 120]
+            colors = colors.astype(np.uint8)
+            grad = ", ".join(f"rgb({int(r)},{int(g)},{int(b)})" for r, g, b in stops)
+            name = "Value" if colour_by == "est_value" else "£/m²"
+            missing = (f'<div style="font-size:0.85em;margin-top:2px"><span style="display:inline-block;width:10px;'
+                       f'height:10px;border-radius:50%;background:rgb(175,175,175);vertical-align:middle"></span> '
+                       f'no value: {(~has).mean():.1%} of the homes shown</div>' if n and (~has).any() else "")
+            legend = mo.md(f"""
+                <div style="max-width:440px">
+                <div style="height:12px;border-radius:3px;background:linear-gradient(to right,{grad})"></div>
+                <div style="display:flex;justify-content:space-between;font-size:0.85em">
+                <span>£{10 ** lo:,.0f}</span><span>{name} at {ref_label} prices (log scale, fixed for the area)</span>
+                <span>£{10 ** hi:,.0f}</span></div>
+                {missing}
+                </div>
+                """)
+
+        line = np.zeros((n, 4), dtype=np.uint8)
+        if outline_sales and n:
+            line[imp["sold"].to_numpy()] = [25, 25, 25, 235]
+        gdf = gpd.GeoDataFrame(
+            tbl.to_pandas(),
+            geometry=shapely.points(imp["lon"].to_numpy(), imp["lat"].to_numpy()),
+            crs="EPSG:4326",
+        )
+        layer = ScatterplotLayer.from_geopandas(
+            gdf, get_fill_color=colors,
+            stroked=bool(outline_sales), get_line_color=line,
+            # rings in metres, so they fade out when zoomed out rather than swamping the colours
+            get_line_width=1.0, line_width_units="meters", line_width_max_pixels=2,
+            get_radius=5, radius_units="meters", radius_min_pixels=2.5, radius_max_pixels=9,
+            pickable=True, auto_highlight=True, highlight_color=[255, 255, 255, 255],
+        )
+        the_map.layers = (layer,)
+        if refit and n:
+            x0, x1 = np.percentile(imp["lon"].to_numpy(), [1, 99])
+            y0, y1 = np.percentile(imp["lat"].to_numpy(), [1, 99])
+            lat_mid = (y0 + y1) / 2
+            span = max(x1 - x0, (y1 - y0) / np.cos(np.radians(lat_mid)), 0.002)
+            view = {"longitude": float((x0 + x1) / 2), "latitude": float(lat_mid),
+                    "zoom": float(np.clip(np.log2(650 * 360 / (512 * span)) - 0.3, 3, 17))}
+            the_map.set_view_state(MapViewState(**view))
+            the_map.fly_to(**view, duration=800)
+        return legend
+
+    return SOURCE_LABELS, prices_map
 
 
 @app.cell(hide_code=True)
@@ -2443,7 +3230,7 @@ def _():
 
     ## Limitations and licences
 
-    **What §1 gives**: one pin per home, sold in the years loaded or in the EPC register, with its tenure, type,
+    **What §1 gives**: one pin per home, sold since 2008 or in the EPC register, with its tenure, type,
     size and EPC history, and for sold homes its latest sale price and sale history, covering England & Wales:
     at building-level accuracy for homes with a UPRN, and postcode-level for sold homes we can't match to one.
 
@@ -2459,8 +3246,8 @@ def _():
     - **Retired postcodes** can't be located at postcode level (<0.5% in the years tested).
     - **Sale prices cover only sales registered with HMLR**, not gifts, right-to-buy discounts, etc.
     - **The EPC register isn't every home.** It covers about 71% of homes in England: well for rented and newer
-      homes, poorly for owner-occupied homes that haven't been sold since 2008. Homes with neither a sale in the
-      loaded years nor an EPC don't appear at all.
+      homes, poorly for owner-occupied homes that haven't been sold since 2008. Homes with neither a sale since
+      2008 nor an EPC don't appear at all.
     - **Tenure is as of the certificate**, which may be years old, and is inferred from why the certificate was
       made for certificates before about 2012. New builds are mostly *unknown*. Tenure shares overstate renting;
       use them to compare areas.

@@ -16,6 +16,7 @@ dependencies = [
     "pyarrow>=26.0.1",
     "pyproj>=3.8.0",
     "python-dotenv>=1.2.4",
+    "scipy>=1.18.1",
     "shapely>=2.2.0",
 ]
 

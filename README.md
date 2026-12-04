@@ -7,6 +7,11 @@ property type, age, floor area and rooms from the EPCs. Locations are exact (bui
 matched to an Energy Performance Certificate (EPC) -> UPRN -> OS Open UPRN coordinate, and
 postcode-level (OS Code-Point Open) otherwise.
 
+Prices come from every sale since 2008, adjusted to today with the UK House Price Index. §1b fills in
+a value for homes that haven't sold (same-postcode sales, then the nearest sales in postcodes with a
+similar share of social housing) and maps actual and estimated prices together, with a check of how
+accurate the estimates are.
+
 ## Quick start
 
 ```bash
@@ -67,5 +72,7 @@ locations only.
 * EPC address data has licence restrictions (energy-efficiency purposes / non-commercial
   research); see "Limitations and licences" at the end of the notebook. Keep outputs internal unless you've checked. The
   UPRN and floor-area columns are open data.
-* Selecting `(ALL ENGLAND & WALES)` runs the address matching over every sale in the selected
-  years: about 45 s and ~9 GB of memory for 2023-25.
+* The notebook loads every sale since 2008 (about 17 million). Selecting `(ALL ENGLAND & WALES)` runs
+  the address matching over all of them: three years took about 45 s and ~9 GB of memory, so the full window
+  needs several times that. Work one local authority at a time. §1b (filling in prices for unsold homes) only
+  runs for a single local authority.
