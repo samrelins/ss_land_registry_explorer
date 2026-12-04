@@ -1640,7 +1640,7 @@ def _():
     | Column | From |
     |---|---|
     | `tenure`, `tenure_date` | The **latest certificate whose tenure is known**, and its date; failing that, inferred from the home's sales (see *Tenure from sales*) |
-    | `tenure_source`, `tenure_desc` | Where the tenure came from (`recorded`, `reason`, `private sale`, `new-build sale B`, `never sold`), and the text saying so in the details box |
+    | `tenure_source`, `tenure_desc` | Where the tenure came from (`recorded`, `corrected`, `reason`, `private sale`, `new-build sale B`, `never sold`), and the text saying so in the details box |
     | `n_sales_all`, `first_sale`, `last_sale`, `sale_history_all` | The home's sales since 2007, from the *Sales history lookup*, whatever years are loaded |
     | `latest_epc`, `latest_reason`, `n_certs` | Date of the latest certificate, why it was made (sale, private let, social let, new build, …), number of certificates |
     | `property_type`, `built_form`, `age_band`, `floor_level` | The latest certificate that records each one. `age_band` is the construction age band (`1950-1966`, `before 1900`), or the year for new builds |
@@ -1653,7 +1653,17 @@ def _():
     from **why the certificate was made** (`epc_tenure_inferred`): a private let → private rent, a social let →
     social rent, a marketed sale → owner-occupied. (Where both exist, 95% of marketed-sale certificates say
     owner-occupied, though some are landlords selling.) New builds are mostly *unknown*: the builder doesn't know
-    who will live there. The rules are SQL macros at the top of `epc_homes`, so they can be changed without
+    who will live there.
+
+    **Let certificates that say owner-occupied.** About 5% of certificates made for a let (384,000 in England and
+    Wales) record the tenure as *owner-occupied*: an assessor's error (perhaps answering who owns the home rather
+    than who lives in it), since an owner-occupier isn't letting it. These count as rented (`epc_contradicts`):
+    the sector of the home's latest certificate that records a rented one, else private rent. The history shows
+    them as e.g. `2020: Private rent (let; EPC says owner-occupied)`. Without this a correct private-let certificate
+    followed months later by a contradictory one (a re-assessment of the same let) made the home owner-occupied.
+    Where a home has two certificates on the same day, the one that agrees with its own reason is kept.
+
+    The rules are SQL macros at the top of `epc_homes`, so they can be changed without
     rebuilding the lookup.
 
     **Tenure from sales.** A new build's only certificate is often the builder's, with tenure *unknown*, and
@@ -1739,6 +1749,12 @@ def epc_homes(con, area_code, available=True, sales=True):
             WHEN r = 'rental (social)' THEN 'Social rent'
             WHEN r = 'marketed sale' THEN 'Owner-occupied' END
     """)
+    # A certificate made for a let that records owner-occupied contradicts itself (about 5% of let certificates):
+    # the reason wins, as an owner-occupier is never letting the home.
+    con.execute("""
+        CREATE OR REPLACE MACRO epc_contradicts(t, r) AS
+            coalesce(r LIKE 'rental%' AND t LIKE 'owner%', FALSE)
+    """)
     con.execute("""
         CREATE OR REPLACE MACRO epc_reason(r) AS CASE
             WHEN r IS NULL THEN 'reason not stated'
@@ -1771,15 +1787,25 @@ def epc_homes(con, area_code, available=True, sales=True):
                  "WHERE FALSE)")
     con.execute(f"""
         CREATE OR REPLACE TEMP TABLE homes_epc AS
-        WITH c AS (  -- one certificate per home per day
+        WITH c0 AS (  -- one certificate per home per day: one that agrees with its reason, if any
             SELECT *, replace(postcode, ' ', '') AS pc_key,
-                   epc_tenure_recorded(tenure_raw) AS t_rec,
-                   coalesce(epc_tenure_recorded(tenure_raw), epc_tenure_inferred(reason_raw)) AS t,
+                   epc_contradicts(tenure_raw, reason_raw) AS contra,
+                   epc_tenure_recorded(tenure_raw) AS t_rec0,
                    epc_reason(reason_raw) AS reason
             FROM {epc}
             WHERE {uprn_filter} AND lodged IS NOT NULL
             QUALIFY row_number() OVER (PARTITION BY uprn, lodged
-                                       ORDER BY tenure_raw NULLS LAST, floor_area NULLS LAST) = 1
+                                       ORDER BY epc_contradicts(tenure_raw, reason_raw),
+                                                tenure_raw NULLS LAST, floor_area NULLS LAST) = 1
+        ),
+        c AS (  -- a let certificate saying owner-occupied takes the home's latest rented sector, else private
+            SELECT * EXCLUDE (t_rec0),
+                   CASE WHEN contra THEN coalesce(home_rent, 'Private rent') ELSE t_rec0 END AS t_rec,
+                   coalesce(CASE WHEN contra THEN coalesce(home_rent, 'Private rent') ELSE t_rec0 END,
+                            epc_tenure_inferred(reason_raw)) AS t
+            FROM (SELECT *, arg_max(t_rec0, lodged) FILTER (WHERE t_rec0 IN ('Private rent', 'Social rent'))
+                                OVER (PARTITION BY uprn) AS home_rent
+                  FROM c0)
         ),
         h AS (
             SELECT uprn,
@@ -1795,6 +1821,7 @@ def epc_homes(con, area_code, available=True, sales=True):
                    min(lodged)               AS first_epc,
                    arg_max(t, lodged) FILTER (WHERE t IS NOT NULL)             AS tenure,
                    arg_max(t_rec IS NULL, lodged) FILTER (WHERE t IS NOT NULL) AS tenure_inferred,
+                   arg_max(contra, lodged) FILTER (WHERE t IS NOT NULL)        AS tenure_corrected,
                    max(lodged) FILTER (WHERE t IS NOT NULL)                    AS tenure_date,
                    arg_max(property_type, lodged) FILTER (WHERE property_type IS NOT NULL) AS property_type,
                    arg_max(built_form, lodged) FILTER (WHERE built_form IS NOT NULL)       AS built_form,
@@ -1804,17 +1831,19 @@ def epc_homes(con, area_code, available=True, sales=True):
                    arg_max(rooms, lodged) FILTER (WHERE rooms BETWEEN 1 AND 50)              AS rooms,
                    arg_max(heated_rooms, lodged) FILTER (WHERE heated_rooms BETWEEN 0 AND 50) AS heated_rooms,
                    string_agg(strftime(lodged, '%Y') || ': ' || coalesce(t, 'tenure unknown')
-                              || ' (' || reason || ')', ' → ' ORDER BY lodged) AS epc_history
+                              || ' (' || reason || CASE WHEN contra THEN '; EPC says owner-occupied' ELSE '' END
+                              || ')', ' → ' ORDER BY lodged) AS epc_history
             FROM c GROUP BY uprn
         )
         , s AS (  -- each home's sales since SALES_FROM_YEAR (none if the lookup isn't ready)
             SELECT * FROM {sales_src}
         ),
         k AS (  -- tenure: from the certificates, else from the sales (see "Tenure from sales" above)
-            SELECT h.* EXCLUDE (tenure, tenure_inferred, tenure_date),
+            SELECT h.* EXCLUDE (tenure, tenure_inferred, tenure_corrected, tenure_date),
                    s.n_sales_all, s.first_sale, s.first_cat, s.first_nb, s.last_sale, s.last_cat,
                    s.sale_history_all,
-                   CASE WHEN h.tenure IS NOT NULL AND NOT h.tenure_inferred THEN 'recorded'
+                   CASE WHEN h.tenure IS NOT NULL AND h.tenure_corrected THEN 'corrected'
+                        WHEN h.tenure IS NOT NULL AND NOT h.tenure_inferred THEN 'recorded'
                         WHEN h.tenure IS NOT NULL THEN 'reason'
                         WHEN s.last_cat = 'A' THEN 'private sale'
                         WHEN s.first_nb = 'Y' AND s.first_cat = 'B' THEN 'new-build sale B'
@@ -1826,11 +1855,11 @@ def epc_homes(con, area_code, available=True, sales=True):
             FROM h LEFT JOIN s USING (uprn)
         )
         SELECT k.* EXCLUDE (epc_tenure, epc_tenure_date, first_cat, first_nb, last_cat),
-               CASE WHEN tenure_source IN ('recorded', 'reason') THEN epc_tenure
+               CASE WHEN tenure_source IN ('recorded', 'reason', 'corrected') THEN epc_tenure
                     WHEN tenure_source = 'private sale' THEN 'Owner-occupied'
                     WHEN tenure_source IN ('new-build sale B', 'never sold') THEN 'Rented, sector unknown'
                END AS tenure,
-               CASE WHEN tenure_source IN ('recorded', 'reason') THEN epc_tenure_date
+               CASE WHEN tenure_source IN ('recorded', 'reason', 'corrected') THEN epc_tenure_date
                     WHEN tenure_source = 'private sale' THEN last_sale
                     WHEN tenure_source = 'new-build sale B' THEN first_sale
                     WHEN tenure_source = 'never sold' THEN first_epc END AS tenure_date,
@@ -1839,6 +1868,8 @@ def epc_homes(con, area_code, available=True, sales=True):
                     WHEN 'recorded' THEN epc_tenure || ' (EPC of ' || year(epc_tenure_date) || ')'
                     WHEN 'reason' THEN epc_tenure || ' (EPC of ' || year(epc_tenure_date)
                                        || ', inferred from why it was made)'
+                    WHEN 'corrected' THEN epc_tenure || ' (EPC of ' || year(epc_tenure_date)
+                                       || ', made for a let but saying owner-occupied)'
                     WHEN 'private sale' THEN 'Owner-occupied (inferred: bought '
                                        || CASE WHEN first_nb = 'Y' AND n_sales_all = 1 THEN 'new ' ELSE '' END
                                        || 'by a private buyer in ' || year(last_sale) || '; could be a landlord)'
@@ -1847,7 +1878,7 @@ def epc_homes(con, area_code, available=True, sales=True):
                                        || 'with a buy-to-let mortgage)'
                     WHEN 'never sold' THEN 'Rented, sector unknown (inferred: built ' || year(first_epc)
                                        || ' and not sold since; social or build-to-rent)'
-               END || CASE WHEN tenure_source IN ('recorded', 'reason') AND last_sale > epc_tenure_date
+               END || CASE WHEN tenure_source IN ('recorded', 'reason', 'corrected') AND last_sale > epc_tenure_date
                            THEN '. Sold in ' || year(last_sale) || ', since then: may have changed' ELSE '' END
                AS tenure_desc,
                CASE WHEN property_type IN ('Flat', 'Maisonette') THEN 'F'
