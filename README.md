@@ -17,6 +17,11 @@ accurate the estimates are.
 two ways: from the EPC register, filling the homes it misses from Census 2021 by output area
 (*Census-calibrated*), and from the Census's own mix by output area plus new builds since, placed within the
 output area by the register (*Census-anchored*). Both are saved in `data/processed/hex_tenure_v2.parquet`.
+§2b gives each hex a typical house price and £/m²: every home in the EPC register is valued nationally with
+§1b's rules, homes missing from the register are allowed for by tenure using §2a, and prices can be shown as a
+multiple of the hex's police force area, local authority or surroundings. It also measures how mixed each hex's
+prices are and how sharply it steps to its neighbours (a first go at edges between cheap and dear housing).
+Saved in `data/processed/hex_prices_v1.parquet`.
 
 ## Quick start
 
@@ -54,7 +59,7 @@ or paste it into chat. The token is only used for the one-off EPC build.
 | `raw/code_point_open/` | OS postcode centres | ~15 MB | notebook downloads |
 | `raw/os_open_uprn/` | OS UPRN coordinates (zip) | ~620 MB | notebook downloads |
 | `raw/uk_hpi/` | UK House Price Index full file (latest monthly release) | ~35 MB | notebook downloads; refreshed when a new release is out |
-| `processed/sales_by_uprn.parquet` | Every sale since 2007 matched to its UPRN (first and latest sale, history), used to infer tenure for new builds | ~140 MB | built from the Price Paid files (about 2 minutes); rebuilt monthly |
+| `processed/sales_by_uprn.parquet` | Every sale since 2007 matched to its UPRN (first, latest and latest category A sale, history), used to infer tenure for new builds and for §2b's prices | ~140 MB | built from the Price Paid files (about 2 minutes); rebuilt monthly |
 | `processed/os_open_uprn.parquet` | UPRN -> coordinates | ~240 MB | built once from the zip |
 | `processed/epc_lookup.parquet` | Every EPC certificate's postcode, address lines, UPRN, date, floor area, tenure, reason, property type, built form, age band, floor level and rooms | ~330 MB | built once from the EPC bulk file |
 | `raw/census/` | Census 2021 tenure of household (TS054), all geographies | ~4 MB | notebook downloads (§2a) |
@@ -62,6 +67,9 @@ or paste it into chat. The token is only used for the one-off EPC build.
 | `processed/uprn_oa_hex.parquet` | Every UPRN in England & Wales -> output area and 350 m hex | ~100 MB | built once (about 1½ minutes); rebuilt when OS Open UPRN changes |
 | `processed/hex_tenure_v2.parquet` | §2a's output: tenure mix per hex (Census-calibrated, Census-anchored and EPC register only), keyed by `hex_id` | ~30 MB | built in under a minute; rebuilt when its inputs change |
 | `processed/la_tenure_v2.parquet` | §2a's check against the Census, by local authority | small | built with the above |
+| `raw/pfa_boundaries/` | Police force area (Dec 2023) boundaries, generalised | ~5 MB | notebook downloads from the ONS (§2b) |
+| `processed/home_values_v1.parquet` | Every home in the EPC register with a value at today's prices (its sale, or §1b's estimate run nationally) | ~400 MB | built in a few minutes (about 10 GB of memory); rebuilt when its inputs change |
+| `processed/hex_prices_v1.parquet` | §2b's output: typical price, £/m², comparisons and spreads per hex, keyed by `hex_id` | ~150 MB | built in about a minute |
 
 **EPC build:** the API's bulk file is an 8 GB zip (~98 GB unpacked), but most of it is
 "recommendations" data we don't use. The notebook reads the zip remotely and downloads only the

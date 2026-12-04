@@ -29,6 +29,7 @@ with app.setup(hide_code=True):
     from lonboard import Map, PolygonLayer, ScatterplotLayer
     from lonboard.view_state import MapViewState
     from pyproj import Transformer
+    from scipy import ndimage, sparse
     from scipy.spatial import cKDTree
 
     # Where the data lives: all in data/ next to the notebook (see "Paths, downloads and caching" in the Reference).
@@ -99,6 +100,20 @@ with app.setup(hide_code=True):
     HEX_TENURE_VERSION = 2  # bump when the tenure-per-hex rules change, to rebuild the table
     HEX_TENURE = PROCESSED / f"hex_tenure_v{HEX_TENURE_VERSION}.parquet"  # §2a's output: one row per hex
     LA_TENURE = PROCESSED / f"la_tenure_v{HEX_TENURE_VERSION}.parquet"
+    # §2b: prices per hex (see "Prices for every home" and "Prices per hex" in the Reference).
+    HOME_VALUES_VERSION = 1  # bump when the per-home rules change, to rebuild the table
+    HOME_VALUES = PROCESSED / f"home_values_v{HOME_VALUES_VERSION}.parquet"  # every home in the register, valued
+    HEX_PRICES_VERSION = 1  # bump when the per-hex rules change
+    HEX_PRICES = PROCESSED / f"hex_prices_v{HEX_PRICES_VERSION}.parquet"  # §2b's output: one row per hex
+    PFA_DIR = RAW / "pfa_boundaries"
+    PFA_URL = ("https://services1.arcgis.com/ESMARspQHYMw9BZ9/arcgis/rest/services/"
+               "Police_Force_Areas_December_2023_EW_BGC/FeatureServer/0/query"
+               "?where=1%3D1&outFields=PFA23CD,PFA23NM&outSR=27700&f=geojson")
+    HEX_LOCAL_M = 2500  # §2b's "surroundings": the standard deviation of the Gaussian, metres
+    HEX_PRICE_MIN = 10  # a hex's price needs at least this many homes (sales, for *sales only*)
+    # §2b's price histograms: log £ (value) and log £/m², in bins PRICE_BIN_W wide (about 4%).
+    PRICE_RANGES = {"value": (np.log(10_000), np.log(20_000_000)), "m2": (np.log(100), np.log(30_000))}
+    PRICE_BIN_W = 0.04
 
 
 @app.cell(hide_code=True)
@@ -115,7 +130,8 @@ def _():
     price where it has sold: the base that later analyses build on. **§1b** fills in a price for the homes that
     haven't sold, from the sales around them, and maps actual and estimated prices together. **§2** adds the homes
     up over the 350 m hex grid used across Safer Streets, one subsection per measure: **§2a** is the tenure mix
-    (social rent, private rent, owner-occupied and other) of each hex.
+    (social rent, private rent, owner-occupied and other) of each hex, and **§2b** its typical house price and
+    £/m² (also compared with its police force, local authority or surroundings) and how mixed its prices are.
 
     ## How the notebook is laid out
 
@@ -845,7 +861,7 @@ def _():
     tenures look out of date or wrong, but it misses tenure changes since March 2021 in existing homes.
 
     **How to use it.** Pick an area to draw (a local authority as of 2021, or everywhere, which is slower), what
-    to colour by, and which estimate: *Census-calibrated* (the method above), *Census-anchored*, or *EPC register
+    to colour by, and which estimate (**Hex opacity** fades the hexes to show the map underneath): *Census-calibrated* (the method above), *Census-anchored*, or *EPC register
     only* (the register's known tenures alone, for comparison). Click a hex for its numbers under all three. The table under the map checks the area's
     totals against the Census. The method and its tests are under *Tenure per hex* in the Reference.
 
@@ -893,8 +909,9 @@ def _(HEX_COLOURS, HEX_ESTIMATES, hex_tenure):
     t_colour = mo.ui.dropdown(options={k: k for k in HEX_COLOURS}, value="Social rent", label="Colour by")
     t_estimate = mo.ui.radio(options={_v: _k for _k, _v in HEX_ESTIMATES.items()},
                              value="Census-calibrated", label="Estimate", inline=True)
-    mo.vstack([t_area, mo.hstack([t_colour, t_estimate], justify="start", gap=2)])
-    return t_area, t_colour, t_estimate
+    t_opacity = mo.ui.slider(start=0, stop=1, step=0.05, value=1, label="Hex opacity", show_value=True)
+    mo.vstack([t_area, mo.hstack([t_colour, t_estimate], justify="start", gap=2), t_opacity])
+    return t_area, t_colour, t_estimate, t_opacity
 
 
 @app.cell(hide_code=True)
@@ -939,6 +956,7 @@ def _(
     _refit = hex_state.get("area") != t_area.value
     hex_state["area"] = t_area.value
     _legend = hex_map(hex_view, t_hexes, t_colour.value, t_estimate.value, refit=_refit)
+    t_layers = hex_view.layers  # for the opacity cell, which reruns after every redraw
     _p = t_estimate.value  # column prefix: "est", "anc" or "epc"
     _n = max(t_hexes["anc_homes" if _p == "anc" else "est_homes"].sum(), 1)
     _sums = {_t: t_hexes[f"{_p}_{_t}"].sum() for _t in ("owner", "private", "social")}
@@ -956,6 +974,14 @@ def _(
         ], justify="start", gap=2),
         _legend,
     ])
+    return (t_layers,)
+
+
+@app.cell(hide_code=True)
+def _(t_layers, t_opacity):
+    # Hex opacity: set on the drawn layer, so moving the slider doesn't redraw the hexes.
+    for _layer in t_layers:
+        _layer.opacity = t_opacity.value
     return
 
 
@@ -971,6 +997,227 @@ def _(new_map):
 @app.cell(hide_code=True)
 def _(t_check):
     t_check
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(rf"""
+    ---
+
+    ## 2b. House prices
+
+    **What this does.** Gives each hex a **typical price**: the value of a typical home (the median), and its
+    **£ per m²**, at today's prices. It also measures how **mixed** the hex's housing is, and how sharply it
+    differs from the hexes next to it, as a first go at the edges between cheap and dear housing (an estate next to
+    a private estate).
+
+    **How it works.**
+
+    1. **A value for every home in the register.** §1b's rules run over all of England and Wales: a home that has
+       sold since {PRICES_FROM_YEAR} keeps its own sale (adjusted to today), and the rest are estimated from the
+       sales around them, from postcodes with a similar tenure mix. That gives about 20 million homes a value,
+       half of them from their own sale.
+    2. **Missing floor areas** (for £/m²). Few homes in the register lack one (0.1%), but those that do are mostly
+       one-room flats, so averaging the building's flats would make them too big. Each gets the median floor area
+       of homes of the same type and number of rooms in its postcode.
+    3. **Homes not in the register.** About 5.5 million homes have had no certificate since 2008, mostly
+       long-held owner-occupied homes, but social homes on settled estates too. §2a estimates each hex's homes
+       by tenure, including these. So each tenure's valued homes in the hex **stand for all of that tenure**
+       there: if a hex has 120 owner-occupied homes but only 60 in the register, each of those 60 counts twice.
+       This is *every home* below; *homes in the register* counts each register home once, and *sales only* is
+       what a naive map of sales gives, for comparison.
+    4. **Typical prices and spreads** per hex, as weighted percentiles of its homes' values.
+
+    **Comparing like with like.** A typical home in inner London costs several times one in the North East, and
+    most of that difference says nothing about how a neighbourhood stands within its own area. So the typical
+    price can be shown **as a multiple of a reference**: the median home of the hex's **police force area**, of
+    its **local authority**, or of its **surroundings** (a smooth average of the hexes within a few km, which
+    follows no boundary). Above 1× (orange) the hex is dearer than its reference, below (purple) cheaper.
+
+    **Edges.** An edge between cheap and dear housing can fall inside a hex or along the border between two, so
+    there are three measures, all ratios (so they need no regional comparison):
+
+    - **Spread within the hex**: the 80th percentile of its homes' values divided by the 20th. High where cheap
+      and dear homes share the hex.
+    - **Biggest step to a neighbour**: the largest ratio between the hex's typical value and a neighbouring
+      hex's. High along an edge between two hexes that are each uniform, which the spread within either misses.
+    - **Spread over the hex and its neighbours**: the 80th ÷ 20th percentile over the seven hexes together
+      (about 1 km across). It catches an edge wherever it falls, but is also high for a hex next to one.
+
+    **How to use it.** Pick an area to draw (a police force area, a local authority as of 2021, or everywhere,
+    which is slower), the **price** (value or £/m²), **which homes count**, what to **show**, and for the typical
+    price what to **compare** it with. **Hex opacity** fades the hexes to show the map underneath. Click a hex
+    for all its numbers at once. The table under the map compares
+    the three ways of counting homes by the hex's share of social housing. Everything is saved in
+    `data/processed/{HEX_PRICES.name}`, one row per hex. The method, and why, is under *Prices for every home*
+    and *Prices per hex* in the Reference.
+
+    > **Read these as rough.** Most homes' values are estimates, typically 10–15% out each (see §1b), though
+    > errors partly cancel over a hex's hundreds of homes. Homes not in the register are valued as the register's
+    > homes of the same tenure in the hex, which assumes long-held homes are worth the same as those that have sold
+    > or been let since 2008. The comparisons and edges are first attempts, to see which pick out the places you
+    > know.
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(fetch_pfa_boundaries, hpi_file, lookups, postcodes):
+    mo.stop(not lookups["homes"], mo.callout(mo.md("§2b needs the EPC lookup (see *Load the data*)."), kind="warn"))
+    _values, _built_v = ensure_home_values(hpi_file, postcodes, UPRN_AREAS)
+    hex_prices, _built = ensure_hex_prices(fetch_pfa_boundaries())
+    _res = hex_prices.filter(pl.col("residential"))
+    _n = _res["n_register"].sum()
+    mo.callout(mo.md(
+        f"**Prices per hex {'built' if _built else 'loaded'}**: {_res.height:,} residential hexes, whose "
+        f"{_n:,} homes in the register were valued from a sale ({_res['n_sold'].sum() / _n:.0%}) or estimated "
+        f"({_res['n_estimated'].sum() / _n:.0%}; {_res['n_no_value'].sum() / _n:.1%} had no estimate). Saved to "
+        f"`data/processed/{HEX_PRICES.name}`."
+    ), kind="success")
+    return (hex_prices,)
+
+
+@app.cell(hide_code=True)
+def _(hex_prices):
+    _las = sorted(hex_prices.filter(pl.col("residential"))["la_name"].drop_nulls().unique().to_list())
+    _forces = sorted(hex_prices["pfa"].drop_nulls().unique().to_list())
+    p2_area = mo.ui.dropdown(
+        options={ALL_EW: ("all", None), **{f"{_f} (police force)": ("pfa", _f) for _f in _forces},
+                 **{_l: ("la", _l) for _l in _las}},
+        value="West Yorkshire (police force)" if "West Yorkshire" in _forces else ALL_EW,
+        label="Area", searchable=True,
+    )
+    p2_measure = mo.ui.radio(options={"Value of a home": "value", "£ per m²": "m2"}, value="Value of a home",
+                             label="Price", inline=True)
+    p2_basis = mo.ui.radio(
+        options={"Every home (allowing for homes not in the register)": "all",
+                 "Homes in the register (sales + estimates)": "register", "Sales only": "sales"},
+        value="Every home (allowing for homes not in the register)", label="Homes counted", inline=True)
+    p2_show = mo.ui.dropdown(
+        options={"Typical price (median)": "p50", "Spread within the hex (80th ÷ 20th percentile)": "spread",
+                 "Biggest step to a neighbouring hex": "step",
+                 "Spread over the hex and its neighbours": "nbhd"},
+        value="Typical price (median)", label="Show")
+    p2_compare = mo.ui.radio(
+        options={"Nothing (£ at today's prices)": "abs", "Police force area": "pfa", "Local authority": "la",
+                 f"Surroundings (~{2 * HEX_LOCAL_M / 1000:g} km)": "local"},
+        value="Nothing (£ at today's prices)", label="Typical price compared with", inline=True)
+    p2_opacity = mo.ui.slider(start=0, stop=1, step=0.05, value=1, label="Hex opacity", show_value=True)
+    mo.vstack([p2_area, p2_measure, p2_basis, p2_show, p2_compare, p2_opacity])
+    return p2_area, p2_basis, p2_compare, p2_measure, p2_opacity, p2_show
+
+
+@app.cell(hide_code=True)
+def _(hex_prices, p2_area):
+    _kind, _name = p2_area.value
+    p2_hexes = hex_prices.filter(
+        pl.col("residential")
+        & (pl.lit(_kind == "all") | ((pl.col("pfa") if _kind == "pfa" else pl.col("la_name")) == _name)))
+    return (p2_hexes,)
+
+
+@app.cell(hide_code=True)
+def _(
+    P2_BASES,
+    p2_area,
+    p2_basis,
+    p2_compare,
+    p2_hexes,
+    p2_measure,
+    p2_show,
+    price_hex_map,
+    price_hex_state,
+    price_hex_view,
+):
+    _refit = price_hex_state.get("area") != p2_area.value
+    price_hex_state["area"] = p2_area.value
+    _legend = price_hex_map(price_hex_view, p2_hexes, p2_measure.value, p2_basis.value, p2_show.value,
+                            p2_compare.value, refit=_refit)
+    p2_layers = price_hex_view.layers  # for the opacity cell, which reruns after every redraw
+    _p = f"value_{p2_basis.value}_"
+    _q = f"m2_{p2_basis.value}_"
+
+
+    def _wmedian(col):
+        _v = p2_hexes.select(col, w=pl.col("est_homes")).drop_nulls()
+        if not _v.height:
+            return float("nan")
+        return float(weighted_median_rows(_v[col].to_numpy()[None, :], _v["w"].to_numpy()[None, :])[0])
+
+
+    _steps = p2_hexes[_p + "nb_step"].drop_nulls()
+    _n = max(p2_hexes["n_register"].sum(), 1)
+    mo.vstack([
+        mo.hstack([
+            mo.stat(f"{p2_hexes.height:,}", label="Residential hexes", caption=f"{p2_hexes['est_homes'].sum():,.0f} homes"),
+            mo.stat(f"£{_wmedian(_p + 'p50'):,.0f}", label="Typical hex: value",
+                    caption=f"£{_wmedian(_q + 'p50'):,.0f} per m² ({P2_BASES[p2_basis.value]})"),
+            mo.stat(f"{(_steps >= 2).mean() if _steps.len() else 0:.0%}", label="Hexes next to a 2× step",
+                    caption="a neighbour's typical value is twice theirs, or half"),
+            mo.stat(f"{p2_hexes['n_sold'].sum() / _n:.0%}", label="Register homes valued from a sale",
+                    caption=f"{p2_hexes['n_estimated'].sum() / _n:.0%} estimated"),
+        ], justify="start", gap=2),
+        _legend,
+    ])
+    return (p2_layers,)
+
+
+@app.cell(hide_code=True)
+def _(p2_layers, p2_opacity):
+    # Hex opacity: set on the drawn layer, so moving the slider doesn't redraw the hexes.
+    for _layer in p2_layers:
+        _layer.opacity = p2_opacity.value
+    return
+
+
+@app.cell(hide_code=True)
+def _(new_map):
+    # The §2b map, made once and updated in place (see *Drawing the map* for why).
+    price_hex_view = new_map([], height=700, view_state=MapViewState(longitude=-2.0, latitude=52.6, zoom=5.5))
+    price_hex_state = {"area": None}  # the area last drawn, to tell when to re-zoom
+    price_hex_view
+    return price_hex_state, price_hex_view
+
+
+@app.cell(hide_code=True)
+def _(P2_BASES, p2_hexes, p2_measure):
+    # The three ways of counting homes side by side, by the hex's share of social rent (§2a, calibrated).
+    _m = p2_measure.value
+    _bands = (pl.when(pl.col("pct_social") < SOCIAL_BANDS[0]).then(pl.lit(SOCIAL_BAND_NAMES[0]))
+              .when(pl.col("pct_social") < SOCIAL_BANDS[1]).then(pl.lit(SOCIAL_BAND_NAMES[1]))
+              .otherwise(pl.lit(SOCIAL_BAND_NAMES[2])))
+    _g = pl.concat([p2_hexes.with_columns(band=_bands), p2_hexes.with_columns(band=pl.lit("All hexes"))])
+    _t = _g.group_by("band").agg(
+        pl.len().alias("Hexes"), pl.col("est_homes").sum().alias("Homes"),
+        *[pl.col(f"{_m}_{_b}_p50").median().alias(_b) for _b in P2_BASES],
+        (pl.col(f"{_m}_sales_p50").is_null()).mean().alias("no_sales"),
+    )
+    _order = {k: i for i, k in enumerate([*SOCIAL_BAND_NAMES, "All hexes"])}
+    _t = _t.sort(pl.col("band").replace_strict(_order, default=9))
+
+
+    def _f(v):
+        return f"£{v:,.0f}" if v is not None else "–"
+
+
+    def _chg(a, b):
+        return f"{b / a - 1:+.0%}" if a and b else ""
+
+
+    _rows = "\n".join(
+        f"| {r['band']} | {r['Hexes']:,} | {r['Homes']:,.0f} | {_f(r['sales'])} | {r['no_sales']:.0%} "
+        f"| {_f(r['register'])} | {_chg(r['sales'], r['register'])} | {_f(r['all'])} | {_chg(r['sales'], r['all'])} |"
+        for r in _t.iter_rows(named=True)
+    )
+    mo.md(
+        f"**Sales only, homes in the register, and every home**, by the hex's share of social rent (§2a). Each is "
+        f"the median over the area's residential hexes of their typical {'£/m²' if _m == 'm2' else 'value'}. "
+        f"*Sales only* leaves out hexes with fewer than {HEX_PRICE_MIN} sales (*no sales price*); *change* is "
+        f"against sales only.\n\n"
+        "| Hex social rent | Hexes | Homes | Sales only | No sales price | Register | Change | Every home | Change |\n"
+        "|---|---|---|---|---|---|---|---|---|\n" + _rows
+    )
     return
 
 
@@ -994,7 +1241,7 @@ def _():
     | Adjusting prices to today | `load_hpi`, `adjust_prices` | Load the data, §1 |
     | Address matching | `selection_filter`, `match_uprns` | §1 |
     | One row per property | `properties` | §1 |
-    | Sales history lookup | `ensure_sales_lookup` | §1 (tenure) |
+    | Sales history lookup | `ensure_sales_lookup` | §1 (tenure), §2b (sales) |
     | Every home: the EPC register | `epc_homes` (tenure rules), `all_homes` | §1 |
     | Coordinates and spreading | `locate` | §1 |
     | Map rules | `new_map`: how every map behaves (zoom, no rotate, details on click) | every map |
@@ -1006,6 +1253,9 @@ def _():
     | Census tenure and output areas | `fetch_census_tenure`, `fetch_oa_boundaries`, `ensure_uprn_areas` | §2a |
     | Tenure per hex | `ensure_hex_tenure` (the rules) | §2a |
     | Drawing the hex map | `hex_map`, `HEX_COLOURS`, `HEX_ESTIMATES` | §2a |
+    | Prices for every home | `ensure_home_values` (the rules; uses §1b's `impute_prices`) | §2b |
+    | Prices per hex | `ensure_hex_prices` (the rules), `fetch_pfa_boundaries`, `hex_neighbours`, `weighted_hist`, `hist_quantiles`; settings `HEX_LOCAL_M`, `HEX_PRICE_MIN`, `PRICE_*` in the setup block | §2b |
+    | Drawing the price hex map | `price_hex_map`, `price_hex_values` | §2b |
     | Address lookup | (an interactive check of the matching) | checking |
     | Limitations and licences | | everything |
 
@@ -2019,12 +2269,13 @@ def _():
     2. matches the addresses to UPRNs with `match_uprns`, the same matching as §1, one batch of postcode areas
        at a time to keep memory down;
     3. writes one row per UPRN to `data/processed/sales_by_uprn.parquet`: number of sales, the **first sale**
-       (date, category A/B, new build or not), the latest sale (date, price, category) and the whole history as
-       text (e.g. `2016: £150,000 (new) → 2022: £182,000`).
+       (date, category A/B, new build or not), the latest sale (date, price, category), the latest **category A**
+       sale (date, price, property type; §2b's prices for every home) and the whole history as text (e.g.
+       `2016: £150,000 (new) → 2022: £182,000`).
 
     Category B sales are included (they are the ones that show a company or a buy-to-let mortgage). It takes a
     few minutes and is rebuilt when it is more than 31 days old, so it picks up HM Land Registry's monthly
-    releases. Addresses that can't be matched to a UPRN (about 4% nationally, more for flats) are not in it, so
+    releases, or when it lacks a column the notebook reads (an older build). Addresses that can't be matched to a UPRN (about 4% nationally, more for flats) are not in it, so
     their homes look as if they never sold.
     """)
     return
@@ -2034,7 +2285,9 @@ def _():
 def ensure_sales_lookup(fetch_price_paid, match_uprns, exact):
     """Build SALES_LOOKUP (see above) if it is missing or more than 31 days old. Needs the EPC lookup (`exact`).
     Returns {"ready", "message"}."""
-    fresh = SALES_LOOKUP.exists() and time.time() - SALES_LOOKUP.stat().st_mtime < 31 * 86400
+    fresh = (SALES_LOOKUP.exists() and time.time() - SALES_LOOKUP.stat().st_mtime < 31 * 86400
+             and {"last_a_sale", "last_a_price", "last_a_ptype"} <= {  # older builds lack §2b's columns
+                 r[0] for r in duckdb.sql(f"DESCRIBE SELECT * FROM '{SALES_LOOKUP}'").fetchall()})
     if not exact:
         return {"ready": False, "message": "No sales history lookup (it needs the EPC lookup)."}
     if not fresh:
@@ -2045,12 +2298,12 @@ def ensure_sales_lookup(fetch_price_paid, match_uprns, exact):
             con.execute("""
                 CREATE TABLE addr_sales AS
                 SELECT pc_key, paon, saon, street, regexp_extract(pc_key, '^[A-Z]+') AS area,
-                       list(struct_pack(date, price, category, new_build)) AS sales
+                       list(struct_pack(date, price, category, new_build, ptype)) AS sales
                 FROM ppd_nominal GROUP BY ALL
             """)
             con.execute("CREATE VIEW ppd AS SELECT * FROM addr_sales")  # what match_uprns reads
             con.execute("""CREATE TABLE uprn_sales (uprn BIGINT, date DATE, price BIGINT,
-                                                   category VARCHAR, new_build VARCHAR)""")
+                                                   category VARCHAR, new_build VARCHAR, ptype VARCHAR)""")
             # Batches of postcode areas of up to ~600k addresses each.
             batches, batch, size = [], [], 0
             for area, n in con.sql("SELECT area, count(*) FROM addr_sales GROUP BY 1 ORDER BY 1").fetchall():
@@ -2067,7 +2320,7 @@ def ensure_sales_lookup(fetch_price_paid, match_uprns, exact):
                 match_uprns(con, where, exact=True)
                 con.execute(f"""
                     INSERT INTO uprn_sales
-                    SELECT DISTINCT a.uprn, s.date, s.price, s.category, s.new_build
+                    SELECT DISTINCT a.uprn, s.date, s.price, s.category, s.new_build, s.ptype
                     FROM addr_match a JOIN addr_sales x USING (pc_key, paon, saon, street),
                          unnest(x.sales) AS t(s)
                     WHERE x.{where}
@@ -2084,6 +2337,10 @@ def ensure_sales_lookup(fetch_price_paid, match_uprns, exact):
                        max(date)                    AS last_sale,
                        arg_max(price, date)         AS last_price,
                        arg_max(category, date)      AS last_cat,
+                       -- the latest standard market sale (category A), for §2b's prices
+                       max(date) FILTER (WHERE category = 'A')            AS last_a_sale,
+                       arg_max(price, date) FILTER (WHERE category = 'A') AS last_a_price,
+                       arg_max(ptype, date) FILTER (WHERE category = 'A') AS last_a_ptype,
                        string_agg(strftime(date, '%Y') || ': £' || format('{{:,}}', price)
                                   || CASE WHEN new_build = 'Y' THEN ' (new)' ELSE '' END
                                   || CASE WHEN category = 'B' THEN ' [B]' ELSE '' END,
@@ -3958,6 +4215,622 @@ def _():
     mo.md(r"""
     ---
 
+    ## Prices for every home
+
+    `ensure_home_values` gives **every home in the EPC register** in England and Wales a value at today's prices,
+    with §1b's rules run over the whole country at once, and saves it as `data/processed/home_values_v1.parquet`
+    (one row per home). It is rebuilt when the EPC lookup, the sales history lookup (monthly) or the UPRN areas
+    are newer, or when `HOME_VALUES_VERSION` changes. It takes a few minutes and about 10 GB of memory.
+
+    1. **The homes**: `epc_homes` for all of England and Wales, as in §2a, each placed in its hex
+       (`ensure_uprn_areas`). Homes whose UPRN has no coordinate are dropped.
+    2. **Their sales**: each home's **latest category A sale since 2008**, from the *Sales history lookup*, adjusted
+       to today with the UK HPI exactly as in §1 (`adjust_prices`: the local authority of the home's postcode, the
+       sale's property type). The floor area for its £/m² is from the certificate in force at the sale (as in *One
+       row per property*, but found by UPRN rather than by address).
+    3. **The rest**: `impute_prices`, §1b's rules unchanged (same postcode, then nearby sales with the same
+       tenure mix, then any nearby sales), with the postcode tenure mix from the whole register. Because it runs
+       over the whole country, the nearest sales can come from across a local authority boundary, which §1b
+       (one local authority at a time) can't do. Run nationally on 4 Dec 2026: 9.6 million homes valued from a
+       sale (48%), 6.9 million from their postcode (34%), 3.5 million from nearby sales (17%) and 0.1 million
+       (0.5%) with no estimate (fewer than 3 sales of their type within 1 km).
+    4. **Missing floor areas** (for £/m²). Only about 24,000 homes in the register (0.1%) have no usable floor
+       area, but they are not a fair sample: they are mostly **one-room flats** (4.6% of one-room flats have
+       none, against 0.01% of three-room flats; top-floor and mid-floor flats a little more often than others).
+       So filling them in with the average flat in the building would make them too big. Each gets the median
+       floor area of homes of the **same type and number of rooms** in its postcode (at least 3 of them), else
+       in England and Wales, else of its type. `floor_area_filled` marks them. (Their *value* is estimated from
+       nearby sale prices directly, as in §1b, so the filled area only affects their £/m².)
+
+    Columns: `uprn`, `col`, `row` (its hex), `pc_key`, `ten` (O / P / S / R / U, as in *Tenure per hex*), `ptype`,
+    `sold`, `sale_date`, `price_source` (as in §1b), `value` and `price_m2` (today's prices), `floor_area`,
+    `floor_area_filled`, `tenure_band` (the postcode's social-rent band).
+
+    Two things this doesn't cover. **Sales that couldn't be matched to a UPRN** (about 4%, more for flats) aren't
+    in the sales history lookup, so those homes are valued as if they hadn't sold, from the sales around them,
+    if they're in the register (most are, under an address written differently). And **homes not in the
+    register at all** (no certificate since 2008: about 5.5 million, mostly long-held owner-occupied homes)
+    have no value here; *Prices per hex* allows for them.
+    """)
+    return
+
+
+@app.function(hide_code=True)
+def ensure_home_values(hpi_csv, postcodes, uprn_areas):
+    """Build (or load) HOME_VALUES (see *Prices for every home*). Returns (path, built)."""
+    inputs = [EPC_LOOKUP, SALES_LOOKUP, Path(uprn_areas)]
+    if HOME_VALUES.exists() and HOME_VALUES.stat().st_mtime > max(p.stat().st_mtime for p in inputs):
+        return HOME_VALUES, False
+    with mo.status.spinner(title="Putting a value on every home in England and Wales (one-off, a few minutes)…"):
+        con = duckdb.connect()  # its own connection: epc_homes' temp tables mustn't clash with §1's
+        con.execute("SET memory_limit = '12GB'")
+        epc_homes(con, ALL_EW, available=True, sales=True)
+        ref_month = load_hpi(con, hpi_csv)
+        # Step 2: each home's latest category A sale since PRICES_FROM_YEAR, shaped as adjust_prices reads it.
+        con.execute(f"""
+            CREATE TEMP TABLE ppd_nominal AS
+            SELECT s.uprn, s.last_a_price AS price, s.last_a_sale AS date, h.pc_key,
+                   coalesce(s.last_a_ptype, h.epc_ptype) AS ptype, '' AS district
+            FROM read_parquet('{SALES_LOOKUP}') s JOIN homes_epc h USING (uprn)
+            WHERE s.last_a_sale >= DATE '{PRICES_FROM_YEAR}-01-01' AND s.last_a_price > 0
+        """)
+        adjust_prices(con, postcodes, ref_month)
+        # The floor area at the sale: the latest certificate on or before it if still valid (10 years), else the
+        # first one after it, else the expired one (as in `properties`).
+        con.execute(f"""
+            CREATE TEMP TABLE certs AS
+            SELECT uprn, lodged, median(floor_area) AS floor_area
+            FROM read_parquet('{EPC_LOOKUP}')
+            WHERE floor_area BETWEEN 15 AND 1000 AND lodged IS NOT NULL
+              AND uprn IN (SELECT uprn FROM ppd_nominal)
+            GROUP BY ALL
+        """)
+        con.execute("""
+            CREATE TEMP TABLE sales AS
+            SELECT p.uprn, p.date, p.ptype, p.adj_price,
+                   CASE WHEN cb.lodged >= p.date - INTERVAL 10 YEAR OR ca.lodged IS NULL
+                        THEN cb.floor_area ELSE ca.floor_area END AS sale_floor_area
+            FROM ppd p
+            ASOF LEFT JOIN certs cb ON cb.uprn = p.uprn AND cb.lodged <= p.date
+            ASOF LEFT JOIN certs ca ON ca.uprn = p.uprn AND ca.lodged >= p.date
+            WHERE p.adj_price > 0
+        """)
+        # Step 1 (with the sales): one row per home, in the columns impute_prices reads.
+        homes = pl.from_arrow(con.sql(f"""
+            SELECT h.uprn, u.col, u.row, h.pc_key, h.tenure, h.rooms,
+                   coalesce(s.ptype, h.epc_ptype) AS ptype,
+                   s.uprn IS NOT NULL AS sold, s.adj_price AS latest_adj_price, s.date AS latest_date,
+                   s.adj_price / s.sale_floor_area AS adj_price_m2,
+                   h.epc_floor_area AS floor_area,
+                   h.easting AS u_easting, h.northing AS u_northing, NULL::DOUBLE AS pc_e, NULL::DOUBLE AS pc_n
+            FROM homes_epc h
+            JOIN read_parquet('{uprn_areas}') u USING (uprn)
+            LEFT JOIN sales s USING (uprn)
+            WHERE h.easting IS NOT NULL
+        """).to_arrow_table())
+        shares = social_shares(con)
+        con.close()
+        # Step 3: §1b's rules.
+        imp = impute_prices(homes, shares)
+        del homes
+        # Step 4: missing floor areas, from homes of the same type and rooms (postcode, then England and Wales).
+        known = imp.filter(pl.col("floor_area").is_not_null())
+        by_pc = (known.group_by("pc_key", "ptype", "rooms")
+                 .agg(fa_pc=pl.col("floor_area").median(), n_pc=pl.len())
+                 .filter(pl.col("n_pc") >= 3).drop("n_pc"))
+        by_rooms = known.group_by("ptype", "rooms").agg(fa_rooms=pl.col("floor_area").median())
+        by_type = known.group_by("ptype").agg(fa_type=pl.col("floor_area").median())
+        out = (
+            imp.join(by_pc, on=["pc_key", "ptype", "rooms"], how="left")
+            .join(by_rooms, on=["ptype", "rooms"], how="left")
+            .join(by_type, on="ptype", how="left")
+            .with_columns(fa=pl.coalesce("floor_area", "fa_pc", "fa_rooms", "fa_type"))
+            .select(
+                "uprn", "col", "row", "pc_key",
+                pl.col("tenure").replace_strict(
+                    {"Owner-occupied": "O", "Private rent": "P", "Social rent": "S", "Rented, sector unknown": "R"},
+                    default="U").fill_null("U").alias("ten"),
+                "ptype", "sold", pl.col("latest_date").alias("sale_date"), "price_source",
+                pl.col("est_value").alias("value"),
+                pl.coalesce("est_price_m2", pl.col("est_value") / pl.col("fa")).alias("price_m2"),
+                pl.col("fa").alias("floor_area"),
+                (pl.col("floor_area").is_null() & pl.col("fa").is_not_null()).alias("floor_area_filled"),
+                "tenure_band",
+            )
+        )
+        part = HOME_VALUES.with_suffix(".parquet.part")
+        out.write_parquet(part, compression="zstd")
+        part.replace(HOME_VALUES)
+    return HOME_VALUES, True
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(rf"""
+    ---
+
+    ## Prices per hex
+
+    `ensure_hex_prices` adds *Prices for every home* up over the hex grid and saves one row per hex (every hex in
+    §2a's table) as `data/processed/{HEX_PRICES.name}`. It is rebuilt when the home values, §2a's tenure table or
+    the force boundaries are newer, or when `HEX_PRICES_VERSION` changes. It takes about a minute.
+
+    **Three ways of counting homes** (`basis` in the column names):
+
+    | `basis` | Each home counts | What it shows |
+    |---|---|---|
+    | `sales` | once if it sold since 2008 (its own adjusted price), else not at all | What a naive map of sales gives: weighted by turnover, so new estates count for more and social housing for nothing (see the warning in §1) |
+    | `register` | once, with its sale or §1b estimate | Every home in the register |
+    | `all` | as many homes as §2a says it stands for (below) | Every home, including the ~5.5 million not in the register |
+
+    **Allowing for homes not in the register** (`all`). §2a estimates each hex's homes by tenure (Census-calibrated:
+    `est_owner`, `est_private`, `est_social`). The homes missing from the register are mostly long-held
+    owner-occupied homes, but on settled estates they are social homes, so giving them the hex's average would
+    value them as the mix of homes that happen to be in the register. Instead each tenure's homes in the
+    register stand for all of that tenure in the hex: a home of tenure $t$ counts $\text{{est}}_t / n_t$, where $n_t$
+    is the hex's valued homes of that tenure. *Rented, sector unknown* homes count towards private and social rent
+    in the hex's known ratio, and homes of unknown tenure towards each tenure in the hex's estimated shares. A
+    tenure with homes in the estimate but none valued in the hex has its homes spread over all the valued homes.
+    So the weights add up to `est_homes`, and the hex's homes are valued tenure by tenure.
+
+    **What is worked out**, for the value of a home (`value_*`) and its £ per m² (`m2_*`), each way of counting
+    (`value_all_p50`, `m2_sales_p20`, …):
+
+    | Column | What |
+    |---|---|
+    | `*_n` | Homes counted (sales for `sales`; weights for `all`) |
+    | `*_p20`, `*_p50`, `*_p80` | The 20th, 50th (median: the *typical* price) and 80th percentiles of the hex's homes |
+    | `*_mean` | The mean |
+    | `*_ref_pfa`, `*_ref_la` | The median over every home in the hex's police force area / local authority (2021) |
+    | `*_ref_local` | The typical price of the hex's surroundings (below) |
+    | `*_nb_max`, `*_nb_min`, `*_nb_step` | The dearest and cheapest residential neighbour's median as a multiple of the hex's, and the biggest step either way (≥ 1) |
+    | `*_local_p20`, `*_local_p80` | Percentiles over the homes of the hex **and its six neighbours** together |
+
+    Percentiles need at least {HEX_PRICE_MIN} homes counted (so `sales` columns are empty where a hex has fewer
+    sales than that). The other columns: `hex_id`, `col`, `row`, `la_name` (from §2a), `pfa` (police force area,
+    the one holding the hex's centre, or the nearest), `est_homes`, `pct_social` and `pct_from_census` (from §2a),
+    `residential`, and the register's homes in the hex: `n_register`, `n_sold`, `n_estimated` and `n_no_value`.
+
+    **How the percentiles are found.** Each hex's homes are put in bins of log price {PRICE_BIN_W:g} wide (about 4%,
+    `PRICE_RANGES` and `PRICE_BIN_W`), with their weights (`weighted_hist`), and the percentiles are read off the
+    cumulative weight, interpolating within the bin (`hist_quantiles`), so to within about 1%. Bins make the
+    other measures cheap: a force's or local authority's median is its hexes' bins added up, and the hex plus its
+    neighbours is the same with the six neighbours (`hex_neighbours`) added in.
+
+    **Comparing like with like across the country.** House prices differ far more between regions than within
+    them: a typical home in Kensington is worth about ten times one in Burnley, and much of that gap says
+    nothing about how a neighbourhood stands within its own area. So §2b can show each hex's typical price
+    **as a multiple of a reference**, three ways:
+
+    - **Police force area** (`ref_pfa`): the median over every home in the force. Ties in with how policing is
+      organised, but forces are large and mixed (the Metropolitan Police covers all of London but the City, so
+      inner London still stands out against outer London).
+    - **Local authority** (`ref_la`, as of 2021): more local, but boundaries cut through neighbourhoods, and a
+      small, uniform authority (the City of London, a rich suburban borough) makes even its pricier parts
+      look ordinary.
+    - **Surroundings** (`ref_local`): a Gaussian-weighted average of the log typical prices of the nearby hexes
+      (standard deviation {HEX_LOCAL_M / 1000:g} km, so most of the weight is within about {2 * HEX_LOCAL_M / 1000:g}
+      km; `HEX_LOCAL_M`), each weighted by its homes. It follows no boundary, so a hex is compared with the
+      area around it whatever council or force it is in. The hex counts in its own surroundings, a little. It is
+      a geometric mean of hex medians rather than a median of homes, so it sits slightly differently from the
+      other two.
+
+    **Edges between cheap and dear housing.** Where an estate meets a private estate, the gap can fall inside a hex
+    or along the border between two. Three measures, all ratios (so no regional adjustment is needed):
+
+    - **Spread within the hex**: the 80th percentile ÷ the 20th (`p80 / p20`). High where cheap and dear homes
+      share a hex: an edge running through it, or just mixed housing.
+    - **Biggest step to a neighbour** (`nb_step`): the largest ratio between the hex's median and a residential
+      neighbour's. High along an edge between two hexes that are each uniform, which the spread within either
+      would miss.
+    - **Spread over the hex and its neighbours** (`local_p80 / local_p20`): the same spread over the seven hexes
+      together (about 1 km across). It picks up an edge wherever it falls, inside the hex or along its border,
+      at the cost of also being high for a hex next to (rather than on) one. It is the closest of the three to
+      "how mixed is the housing within a few minutes' walk".
+
+    None of these says which side of an edge a hex is on; `nb_max` and `nb_min` do (a hex whose dearest
+    neighbour is twice its price is on the cheap side of an edge).
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(download):
+    def fetch_pfa_boundaries():
+        """Police force area boundaries (December 2023, generalised; BNG GeoJSON with PFA23NM): downloaded once."""
+        dest = PFA_DIR / "pfa_boundaries_dec23_bgc.geojson"
+        download(PFA_URL, dest, "Police force area boundaries (ONS)")
+        if len(gpd.read_file(dest)) != 43:
+            dest.unlink()
+            raise RuntimeError(f"The ONS didn't send the 43 force boundaries. Try again, or download them from {PFA_URL}")
+        return dest
+
+    return (fetch_pfa_boundaries,)
+
+
+@app.function(hide_code=True)
+def hex_neighbours(col, row):
+    """For hexes given by arrays `col` and `row`, the positions in those arrays of each hex's six neighbours: an
+    (n, 6) int array, -1 where the neighbour isn't among them."""
+    col, row = np.asarray(col, np.int64), np.asarray(row, np.int64)
+
+    def key(c, r):
+        return (c + 2**20) * 2**22 + (r + 2**20)
+
+    k = key(col, row)
+    order = np.argsort(k)
+    sk = k[order]
+    odd = col % 2 == 1
+    out = np.full((len(col), 6), -1, np.int64)
+    # (column step, row step from an even column, row step from an odd one): odd columns sit half a hex higher
+    for j, (dc, de, do) in enumerate(((0, 1, 1), (0, -1, -1), (-1, -1, 0), (-1, 0, 1), (1, -1, 0), (1, 0, 1))):
+        kk = key(col + dc, row + np.where(odd, do, de))
+        pos = np.minimum(np.searchsorted(sk, kk), len(sk) - 1)
+        found = sk[pos] == kk
+        out[found, j] = order[pos[found]]
+    return out
+
+
+@app.function(hide_code=True)
+def weighted_hist(idx, logv, w, n, rng):
+    """Each hex's homes in bins of log price (a sparse n x bins matrix of weights): `idx` the hex of each home (0 to
+    n-1), `logv` its log price, `w` its weight, `rng` the (low, high) of the bins (values outside go in the end
+    bins). Homes with no price or no weight are left out."""
+    lo, hi = rng
+    nb = int(np.ceil((hi - lo) / PRICE_BIN_W))
+    ok = np.isfinite(logv) & (w > 0)
+    b = np.clip(((logv[ok] - lo) / PRICE_BIN_W).astype(np.int64), 0, nb - 1)
+    return sparse.csr_matrix((w[ok], (idx[ok], b)), shape=(n, nb))
+
+
+@app.function(hide_code=True)
+def hist_quantiles(H, qs, rng, chunk=50_000):
+    """The weighted quantiles `qs` (in log price) of each row of `H` (from `weighted_hist` with the same `rng`),
+    interpolated within the bin: a (len(qs), rows) array, NaN for rows with no weight."""
+    lo = rng[0]
+    out = np.full((len(qs), H.shape[0]), np.nan)
+    for a in range(0, H.shape[0], chunk):
+        D = H[a:a + chunk].toarray()
+        cum = np.cumsum(D, axis=1)
+        tot = cum[:, -1]
+        rows = np.arange(len(D))
+        for k, q in enumerate(qs):
+            target = q * tot
+            j = np.argmax(cum >= target[:, None] * (1 - 1e-12), axis=1)  # the first bin reaching the target
+            before = np.where(j > 0, cum[rows, j - 1], 0.0)
+            inbin = D[rows, j]
+            frac = np.clip(np.where(inbin > 0, (target - before) / np.where(inbin > 0, inbin, 1), 0.5), 0, 1)
+            out[k, a:a + chunk] = np.where(tot > 0, lo + (j + frac) * PRICE_BIN_W, np.nan)
+    return out
+
+
+@app.function(hide_code=True)
+def ensure_hex_prices(pfa_path):
+    """Build (or load) HEX_PRICES (see *Prices per hex*). Returns (hex_prices, built)."""
+    inputs = [HOME_VALUES, HEX_TENURE, Path(pfa_path)]
+    if HEX_PRICES.exists() and HEX_PRICES.stat().st_mtime > max(p.stat().st_mtime for p in inputs):
+        return pl.read_parquet(HEX_PRICES), False
+    with mo.status.spinner(title="Adding up prices over every hex (about a minute)…"):
+        ht = pl.read_parquet(HEX_TENURE, columns=[
+            "hex_id", "col", "row", "la_name", "est_owner", "est_private", "est_social", "est_homes",
+            "epc_private", "epc_social", "pct_owner", "pct_private", "pct_social", "pct_from_census", "residential",
+        ]).with_row_index("i")
+        n = ht.height
+        col, row = ht["col"].to_numpy(), ht["row"].to_numpy()
+        hv = (pl.read_parquet(HOME_VALUES, columns=["col", "row", "ten", "sold", "price_source", "value", "price_m2"])
+              .with_columns(pl.col("ten").fill_null("U")))
+        hv = hv.join(ht.select("col", "row", "i"), on=["col", "row"], how="inner")
+        counts = hv.group_by("i").agg(
+            n_register=pl.len(), n_sold=pl.col("sold").sum(),
+            n_estimated=(~pl.col("sold") & pl.col("value").is_not_null()).sum(),
+            n_no_value=pl.col("value").is_null().sum())
+        hv = hv.filter(pl.col("value").is_not_null())
+
+        # Weights for `all`: each tenure's valued homes stand for all of that tenure in the hex (see above).
+        f_soc = (pl.col("epc_social") / (pl.col("epc_social") + pl.col("epc_private"))).fill_nan(0.5).fill_null(0.5)
+        third = 1 / 3
+        hv = hv.join(ht.select("i", "est_owner", "est_private", "est_social", "pct_owner", "pct_private",
+                               "pct_social", f_soc.alias("f_soc")), on="i").with_columns(
+            fo=pl.when(pl.col("ten") == "O").then(1.0)
+            .when(pl.col("ten") == "U").then(pl.col("pct_owner").fill_null(third)).otherwise(0.0),
+            fp=pl.when(pl.col("ten") == "P").then(1.0).when(pl.col("ten") == "R").then(1 - pl.col("f_soc"))
+            .when(pl.col("ten") == "U").then(pl.col("pct_private").fill_null(third)).otherwise(0.0),
+            fs=pl.when(pl.col("ten") == "S").then(1.0).when(pl.col("ten") == "R").then(pl.col("f_soc"))
+            .when(pl.col("ten") == "U").then(pl.col("pct_social").fill_null(third)).otherwise(0.0),
+        )
+        per_hex = hv.group_by("i").agg(n_o=pl.col("fo").sum(), n_p=pl.col("fp").sum(), n_s=pl.col("fs").sum(),
+                                       n_v=pl.len())
+        hv = hv.join(per_hex, on="i")
+
+        def ratio(est, nt):
+            return pl.when(pl.col(nt) > 1e-9).then(pl.col(est) / pl.col(nt)).otherwise(0.0)
+
+        def unplaced(est, nt):
+            return pl.when(pl.col(nt) > 1e-9).then(0.0).otherwise(pl.col(est))
+
+        hv = hv.with_columns(w_all=(
+            pl.col("fo") * ratio("est_owner", "n_o") + pl.col("fp") * ratio("est_private", "n_p")
+            + pl.col("fs") * ratio("est_social", "n_s")
+            + (unplaced("est_owner", "n_o") + unplaced("est_private", "n_p") + unplaced("est_social", "n_s"))
+            / pl.col("n_v")))
+
+        idx = hv["i"].to_numpy().astype(np.int64)
+        weights = {"sales": hv["sold"].to_numpy().astype(float), "register": np.ones(hv.height),
+                   "all": hv["w_all"].to_numpy()}
+        logs = {"value": np.log(hv["value"].to_numpy()),
+                "m2": np.log(hv["price_m2"].fill_null(np.nan).to_numpy())}
+        del hv
+
+        # The neighbours, the hex-plus-neighbours sum (A), and the groups for the reference medians.
+        nb = hex_neighbours(col, row)
+        a_rows = np.repeat(np.arange(n), 7)
+        a_cols = np.column_stack([np.arange(n), nb]).ravel()
+        keep = a_cols >= 0
+        A = sparse.csr_matrix((np.ones(keep.sum()), (a_rows[keep], a_cols[keep])), shape=(n, n))
+        xoff, yoff = HEX_OFFSET
+        cx, cy = xoff + HEX_DX * col, yoff + HEX_H * row + HEX_H / 2 * (col % 2)
+        pfa = gpd.read_file(pfa_path).to_crs(27700)
+        tree = shapely.STRtree(pfa.geometry.values)
+        pts = shapely.points(cx, cy)
+        pi = np.full(n, -1, np.int64)
+        a, b = tree.query(pts, predicate="within")
+        pi[a] = b
+        miss = np.flatnonzero(pi < 0)  # centres just off the generalised coastline
+        a, b = tree.query_nearest(pts[miss])
+        pi[miss[a]] = b
+        pfa_name = pfa["PFA23NM"].to_numpy()[pi]
+        groups = {"pfa": pfa_name, "la": ht["la_name"].fill_null("").to_numpy()}
+        residential = ht["residential"].to_numpy()
+
+        def ref_median(H, labels, rng):
+            codes, uniq = pd.factorize(labels)
+            ok = (codes >= 0) & (labels != "")
+            G = sparse.csr_matrix((np.ones(ok.sum()), (codes[ok], np.flatnonzero(ok))), shape=(len(uniq), n))
+            med = hist_quantiles(G @ H, (0.5,), rng)[0]
+            return np.where(ok, med[np.maximum(codes, 0)], np.nan)
+
+        def ref_local(logp, w):
+            ok = np.isfinite(logp) & (w > 0)
+            c0, r0 = col.min(), row.min()
+            shape = (col.max() - c0 + 1, row.max() - r0 + 1)
+            W, V = np.zeros(shape), np.zeros(shape)
+            np.add.at(W, (col[ok] - c0, row[ok] - r0), w[ok])
+            np.add.at(V, (col[ok] - c0, row[ok] - r0), w[ok] * logp[ok])
+            sig = (HEX_LOCAL_M / HEX_DX, HEX_LOCAL_M / HEX_H)  # in columns and rows
+            Ws = ndimage.gaussian_filter(W, sig, mode="constant", truncate=3)
+            Vs = ndimage.gaussian_filter(V, sig, mode="constant", truncate=3)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                return (Vs / Ws)[col - c0, row - r0]
+
+        cols = {}
+        for m, rng in PRICE_RANGES.items():
+            for basis, w in weights.items():
+                p = f"{m}_{basis}_"
+                H = weighted_hist(idx, logs[m], w, n, rng)
+                wt = np.asarray(H.sum(axis=1)).ravel()
+                q20, q50, q80 = hist_quantiles(H, (0.2, 0.5, 0.8), rng)
+                enough = wt >= HEX_PRICE_MIN
+                q20, q50, q80 = (np.where(enough, q, np.nan) for q in (q20, q50, q80))
+                ok = np.isfinite(logs[m]) & (w > 0)
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    mean = (np.bincount(idx[ok], w[ok] * np.exp(logs[m][ok]), n)
+                            / np.bincount(idx[ok], w[ok], n))
+                # Neighbours: residential ones with a median of their own.
+                good = residential & np.isfinite(q50)
+                nq = np.where((nb >= 0) & good[np.maximum(nb, 0)], q50[np.maximum(nb, 0)], np.nan)
+                has = np.isfinite(nq).any(axis=1) & np.isfinite(q50)
+                with np.errstate(invalid="ignore"):
+                    nmax = np.where(has, np.nanmax(np.where(has[:, None], nq, 0), axis=1) - q50, np.nan)
+                    nmin = np.where(has, np.nanmin(np.where(has[:, None], nq, 0), axis=1) - q50, np.nan)
+                AH = A @ H  # the hex and its neighbours
+                l20, l80 = hist_quantiles(AH, (0.2, 0.8), rng)
+                lw = np.asarray(AH.sum(axis=1)).ravel()
+                cols.update({
+                    p + "n": wt, p + "p20": np.exp(q20), p + "p50": np.exp(q50), p + "p80": np.exp(q80),
+                    p + "mean": np.where(enough, mean, np.nan),
+                    p + "ref_pfa": np.exp(ref_median(H, groups["pfa"], rng)),
+                    p + "ref_la": np.exp(ref_median(H, groups["la"], rng)),
+                    p + "ref_local": np.exp(ref_local(q50, wt)),
+                    p + "nb_max": np.exp(nmax), p + "nb_min": np.exp(nmin),
+                    p + "nb_step": np.exp(np.fmax(np.abs(nmax), np.abs(nmin))),
+                    p + "local_p20": np.where(lw >= HEX_PRICE_MIN, np.exp(l20), np.nan),
+                    p + "local_p80": np.where(lw >= HEX_PRICE_MIN, np.exp(l80), np.nan),
+                })
+        out = (
+            ht.select("i", "hex_id", "col", "row", "la_name", "est_homes", "pct_social", "pct_from_census",
+                      "residential")
+            .with_columns(pfa=pl.Series(pfa_name))
+            .join(counts, on="i", how="left")
+            .with_columns(pl.col("n_register", "n_sold", "n_estimated", "n_no_value").fill_null(0))
+            .with_columns(**{k: pl.Series(v, nan_to_null=True) for k, v in cols.items()})
+            .drop("i")
+        )
+        part = HEX_PRICES.with_suffix(".parquet.part")
+        out.write_parquet(part, compression="zstd")
+        part.replace(HEX_PRICES)
+    return pl.read_parquet(HEX_PRICES), True
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    ---
+
+    ## Drawing the price hex map
+
+    `price_hex_map` draws §2b's residential hexes on its map (made once and updated in place, like the others) and
+    returns the legend. `price_hex_values` gives the number each hex is coloured by (in log terms) for §2b's
+    controls. Colour scales are fixed over every residential hex in England and Wales, under all three ways of
+    counting homes, so a colour means the same whichever area or way of counting is shown:
+
+    - **Typical price, not compared**: a log scale from the 2nd to the 98th percentile of the hexes' medians.
+    - **Typical price, compared**: a diverging scale centred on 1× (the reference), purple below and orange above,
+      symmetric on a log scale out to the 98th percentile of how far hexes sit from it.
+    - **Edges**: a log scale from 1× (no spread) to the 98th percentile.
+
+    The details box (on click) gives the hex's homes, its typical value and £/m² under all three ways of counting,
+    each comparison, the edge measures, and how its register homes were valued.
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(hex_prices):
+    P2_BASES = {"all": "every home", "register": "homes in the register", "sales": "sales only"}
+    P2_COMPARE = {"abs": "not compared", "pfa": "police force area", "la": "local authority",
+                  "local": "surroundings"}
+    P2_EDGES = {"spread": "spread within the hex", "step": "biggest step to a neighbour",
+                "nbhd": "spread over the hex and its neighbours"}
+
+
+    def price_hex_values(hexes, measure, basis, show, compare):
+        """Log of what each hex is coloured by, and the scale's key: (measure, "abs"), (measure, compare) or
+        (measure, edge)."""
+        p = f"{measure}_{basis}_"
+
+        def g(c):
+            return hexes[p + c].cast(pl.Float64).to_numpy()
+
+        with np.errstate(invalid="ignore", divide="ignore"):
+            if show == "p50":
+                v = np.log(g("p50"))
+                return (v, (measure, "abs")) if compare == "abs" else (v - np.log(g("ref_" + compare)),
+                                                                       (measure, compare))
+            if show == "spread":
+                return np.log(g("p80") / g("p20")), (measure, "spread")
+            if show == "step":
+                return np.log(g("nb_step")), (measure, "step")
+            return np.log(g("local_p80") / g("local_p20")), (measure, "nbhd")
+
+
+    # Fixed colour scales over every residential hex, all three ways of counting.
+    _res = hex_prices.filter(pl.col("residential"))
+    P2_SCALES = {}
+    for _m in PRICE_RANGES:
+        for _show, _cmp in [("p50", "abs"), ("p50", "pfa"), ("p50", "la"), ("p50", "local"),
+                            ("spread", None), ("step", None), ("nbhd", None)]:
+            _v = np.concatenate([price_hex_values(_res, _m, _b, _show, _cmp or "abs")[0] for _b in P2_BASES])
+            _v = _v[np.isfinite(_v)]
+            _key = price_hex_values(_res.head(1), _m, "all", _show, _cmp or "abs")[1]
+            if _key[1] == "abs":
+                P2_SCALES[_key] = tuple(np.percentile(_v, [2, 98]))
+            elif _show == "p50":
+                P2_SCALES[_key] = float(np.clip(np.percentile(np.abs(_v), 98), np.log(1.25), np.log(4)))
+            else:
+                P2_SCALES[_key] = float(max(np.percentile(_v, 98), np.log(1.1)))
+    _viridis = np.array([[68, 1, 84], [65, 68, 135], [42, 120, 142], [34, 168, 132], [122, 209, 81],
+                         [253, 231, 37]], dtype=float)
+    _diverging = np.array([[84, 39, 136], [153, 142, 195], [235, 235, 235], [241, 163, 64], [179, 88, 6]],
+                          dtype=float)
+    _to_lonlat = Transformer.from_crs(27700, 4326, always_xy=True)
+
+
+    def _money(v, m2=False):
+        return "–" if v is None or not np.isfinite(v) else (f"£{v:,.0f}" if m2 or v < 10_000 else
+                                                            f"£{v / 1000:,.0f}k" if v < 1e6 else f"£{v / 1e6:,.2f}M")
+
+
+    def _times(v):
+        return "–" if v is None or not np.isfinite(v) else f"{v:.2f}×"
+
+
+    def price_hex_map(the_map, hexes, measure, basis, show, compare, refit=True):
+        """Draw the residential `hexes` (rows of `hex_prices`) on `the_map`, coloured as §2b's controls say, and
+        return the legend. With `refit` the view fits them."""
+        v, key = price_hex_values(hexes, measure, basis, show, compare)
+        has = np.isfinite(v)
+        if key[1] == "abs":
+            lo, hi = P2_SCALES[key]
+            u, ramp = (np.nan_to_num(v) - lo) / (hi - lo), _viridis
+        elif show == "p50":
+            hi = P2_SCALES[key]
+            u, ramp = (np.nan_to_num(v) + hi) / (2 * hi), _diverging
+        else:
+            hi = P2_SCALES[key]
+            u, ramp = np.nan_to_num(v) / hi, _viridis
+        u = np.clip(u, 0, 1)
+        x = np.linspace(0, 1, len(ramp))
+        colors = np.column_stack([*(np.interp(u, x, ramp[:, k]) for k in range(3)), np.full(len(u), 200)])
+        colors[~has] = [175, 175, 175, 120]
+
+        # The details box: every way of counting for the typical prices, the selected one for the rest.
+        d = {c: hexes[c].cast(pl.Float64).to_numpy() if hexes[c].dtype.is_numeric() else hexes[c].to_numpy()
+             for c in hexes.columns}
+        p = f"value_{basis}_"
+        q = f"m2_{basis}_"
+        rows = range(hexes.height)
+
+        def each(f):
+            return [f(i) for i in rows]
+
+        tbl = pd.DataFrame({
+            "Hex": d["hex_id"],
+            "Local authority (2021) · police force": each(lambda i: f"{d['la_name'][i] or '–'} · {d['pfa'][i]}"),
+            "Homes (every home, estimated)": each(lambda i: f"{d['est_homes'][i]:,.0f}"),
+            "Typical value: every home · register · sales": each(lambda i: " · ".join(
+                _money(d[f"value_{b}_p50"][i]) for b in P2_BASES)),
+            "Typical £/m²: every home · register · sales": each(lambda i: " · ".join(
+                _money(d[f"m2_{b}_p50"][i], m2=True) for b in P2_BASES)),
+            f"Value ({P2_BASES[basis]}): middle 60% · mean": each(lambda i: (
+                f"{_money(d[p + 'p20'][i])} – {_money(d[p + 'p80'][i])} · {_money(d[p + 'mean'][i])}")),
+            "Typical value vs force · LA · surroundings": each(lambda i: " · ".join(
+                _times(d[p + 'p50'][i] / d[p + 'ref_' + c][i]) for c in ("pfa", "la", "local"))),
+            "Typical £/m² vs force · LA · surroundings": each(lambda i: " · ".join(
+                _times(d[q + 'p50'][i] / d[q + 'ref_' + c][i]) for c in ("pfa", "la", "local"))),
+            "Value spread: in hex · with neighbours": each(lambda i: (
+                f"{_times(d[p + 'p80'][i] / d[p + 'p20'][i])} · "
+                f"{_times(d[p + 'local_p80'][i] / d[p + 'local_p20'][i])}")),
+            "Neighbours' typical value: cheapest · dearest": each(lambda i: (
+                f"{_times(d[p + 'nb_min'][i])} · {_times(d[p + 'nb_max'][i])} this hex's")),
+            "Register homes: sold · estimated · no value": each(lambda i: (
+                f"{d['n_sold'][i]:,.0f} · {d['n_estimated'][i]:,.0f} · {d['n_no_value'][i]:,.0f}"
+                f" (and {d['pct_from_census'][i]:.0%} of homes not in the register)")),
+        })
+        poly = hex_polygons(hexes["col"].to_numpy(), hexes["row"].to_numpy()).to_crs(4326)
+        gdf = gpd.GeoDataFrame(tbl, geometry=poly.values, crs="EPSG:4326")
+        layer = PolygonLayer.from_geopandas(
+            gdf, get_fill_color=colors.astype(np.uint8), stroked=True, get_line_color=[255, 255, 255, 90],
+            get_line_width=8, line_width_units="meters", line_width_min_pixels=0, pickable=True,
+            auto_highlight=True, highlight_color=[255, 255, 255, 120],
+        )
+        the_map.layers = (layer,)
+        if refit and hexes.height:
+            lon, lat = _to_lonlat.transform(np.percentile(d["col"] * HEX_DX + HEX_OFFSET[0], [1, 99]),
+                                            np.percentile(d["row"] * HEX_H + HEX_OFFSET[1], [1, 99]))
+            lat_mid = (lat[0] + lat[1]) / 2
+            span = max(lon[1] - lon[0], (lat[1] - lat[0]) / np.cos(np.radians(lat_mid)), 0.01)
+            view = {"longitude": float((lon[0] + lon[1]) / 2), "latitude": float(lat_mid),
+                    "zoom": float(np.clip(np.log2(650 * 360 / (512 * span)) - 0.3, 3, 15))}
+            the_map.set_view_state(MapViewState(**view))
+            the_map.fly_to(**view, duration=800)
+
+        grad = ", ".join(f"rgb({int(r)},{int(g)},{int(b)})" for r, g, b in ramp)
+        m2 = measure == "m2"
+        what = "£/m²" if m2 else "value"
+        if key[1] == "abs":
+            ends = (_money(np.exp(lo), m2) + " or less", f"typical {what} ({P2_BASES[basis]})",
+                    _money(np.exp(hi), m2) + " or more")
+        elif show == "p50":
+            ends = (f"{np.exp(-hi):.2f}× or less", f"typical {what} ÷ that of the {P2_COMPARE[compare]} (1× in the middle)",
+                    f"{np.exp(hi):.2f}× or more")
+        else:
+            ends = ("1×", f"{P2_EDGES[show]}, {what} ({P2_BASES[basis]})", f"{np.exp(hi):.2f}× or more")
+        return mo.md(f"""
+            <div style="max-width:520px">
+            <div style="height:12px;border-radius:3px;background:linear-gradient(to right,{grad})"></div>
+            <div style="display:flex;justify-content:space-between;font-size:0.85em;gap:8px">
+            <span>{ends[0]}</span><span style="text-align:center">{ends[1]}</span><span>{ends[2]}</span></div>
+            </div>
+            """)
+
+    return P2_BASES, price_hex_map
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    ---
+
     ## Address lookup
 
     A check on the matching. Type a postcode (and optionally part of an address) to see what the EPC lookup holds
@@ -4038,6 +4911,11 @@ def _():
       filling in can't correct homes the register holds with a different tenure from the Census (Tower Hamlets'
       social rent stays well below the Census). The Census-anchored estimate keeps the Census's mix instead, but
       misses changes of tenure since March 2021. See §2a.
+    - **§2b's prices per hex rest mostly on estimates.** About half the register's homes are valued from their own
+      sale, the rest from sales nearby (§1b's rules, typically 10–15% out per home). Homes not in the register are
+      valued as the register's homes of the same tenure in their hex. Sales that couldn't be matched to a UPRN
+      are left out. The comparisons with force, local authority and surroundings, and the edge measures, are
+      prototypes.
     - **Adjusted prices follow the local authority's index**, so faster or slower change within part of a local
       authority isn't captured, and a property that has been extended or renovated since its sale is adjusted as
       if it hadn't changed. The further back the sale, the rougher the estimate. The latest few months of the
@@ -4066,8 +4944,8 @@ def _():
     right 2026. This data is licensed under the Open Government Licence v3.0.* *Contains OS data © Crown copyright
     and database right 2026.* EPC data © Crown copyright, from the MHCLG EPC register. The UK House Price Index is
     published by HM Land Registry with the Office for National Statistics under the same Open Government Licence.
-    §2a uses Census 2021 data and output area boundaries: *Source: Office for National Statistics licensed under
-    the Open Government Licence v3.0.*
+    §2a uses Census 2021 data and output area boundaries, and §2b police force area boundaries: *Source: Office for
+    National Statistics licensed under the Open Government Licence v3.0.*
     """)
     return
 
