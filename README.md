@@ -12,6 +12,12 @@ a value for homes that haven't sold (same-postcode sales, then the nearest sales
 similar share of social housing) and maps actual and estimated prices together, with a check of how
 accurate the estimates are.
 
+§2 adds the homes up over the 350 m hex grid used across Safer Streets (the same grid and hex IDs as
+`osm_land_use`). §2a estimates each hex's tenure mix (social rent / private rent / owner-occupied and other)
+two ways: from the EPC register, filling the homes it misses from Census 2021 by output area
+(*Census-calibrated*), and from the Census's own mix by output area plus new builds since, placed within the
+output area by the register (*Census-anchored*). Both are saved in `data/processed/hex_tenure_v2.parquet`.
+
 ## Quick start
 
 ```bash
@@ -51,6 +57,11 @@ or paste it into chat. The token is only used for the one-off EPC build.
 | `processed/sales_by_uprn.parquet` | Every sale since 2007 matched to its UPRN (first and latest sale, history), used to infer tenure for new builds | ~140 MB | built from the Price Paid files (about 2 minutes); rebuilt monthly |
 | `processed/os_open_uprn.parquet` | UPRN -> coordinates | ~240 MB | built once from the zip |
 | `processed/epc_lookup.parquet` | Every EPC certificate's postcode, address lines, UPRN, date, floor area, tenure, reason, property type, built form, age band, floor level and rooms | ~330 MB | built once from the EPC bulk file |
+| `raw/census/` | Census 2021 tenure of household (TS054), all geographies | ~4 MB | notebook downloads (§2a) |
+| `raw/oa_boundaries/` | Output area (2021) boundaries, generalised, with LSOA names | ~45 MB | notebook downloads from the ONS feature service (§2a, about 1½ minutes) |
+| `processed/uprn_oa_hex.parquet` | Every UPRN in England & Wales -> output area and 350 m hex | ~100 MB | built once (about 1½ minutes); rebuilt when OS Open UPRN changes |
+| `processed/hex_tenure_v2.parquet` | §2a's output: tenure mix per hex (Census-calibrated, Census-anchored and EPC register only), keyed by `hex_id` | ~30 MB | built in under a minute; rebuilt when its inputs change |
+| `processed/la_tenure_v2.parquet` | §2a's check against the Census, by local authority | small | built with the above |
 
 **EPC build:** the API's bulk file is an 8 GB zip (~98 GB unpacked), but most of it is
 "recommendations" data we don't use. The notebook reads the zip remotely and downloads only the

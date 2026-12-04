@@ -22,10 +22,11 @@ with app.setup(hide_code=True):
     import httpx
     import marimo as mo
     import numpy as np
+    import pandas as pd
     import polars as pl
     import shapely
     from dotenv import dotenv_values
-    from lonboard import Map, ScatterplotLayer
+    from lonboard import Map, PolygonLayer, ScatterplotLayer
     from lonboard.view_state import MapViewState
     from pyproj import Transformer
     from scipy.spatial import cKDTree
@@ -81,6 +82,24 @@ with app.setup(hide_code=True):
     # The "district" choice in §1 that means everywhere.
     ALL_EW = "(ALL ENGLAND & WALES)"
 
+    # §2: the 350 m hex grid shared with the rest of Safer Streets (see "The hex grid" in the Reference).
+    HEX_H = 350.0  # flat-to-flat height, m
+    HEX_S = HEX_H / np.sqrt(3)  # side length
+    HEX_DX = 1.5 * HEX_S  # column spacing
+    HEX_OFFSET = (-HEX_S / 2, -HEX_H / 3)  # the Metropolitan Police's offset ("A"), as in osm_land_use
+    HEX_MIN_HOMES = 50  # a "residential" hex has at least this many homes (estimated); only these are mapped
+    # §2a: Census 2021 tenure by output area, and the output areas' boundaries (see "Census tenure and output areas").
+    CENSUS_DIR = RAW / "census"
+    CENSUS_TENURE_URL = "https://www.nomisweb.co.uk/output/census/2021/census2021-ts054.zip"
+    OA_DIR = RAW / "oa_boundaries"
+    OA_BOUNDARIES_URL = ("https://services1.arcgis.com/ESMARspQHYMw9BZ9/arcgis/rest/services/"
+                         "OA_2021_EW_BGC_V2_RUC/FeatureServer/0/query")
+    UPRN_AREAS = PROCESSED / "uprn_oa_hex.parquet"  # every UPRN in England & Wales -> output area and hex
+    CENSUS_DAY = "2021-03-21"  # Census 2021 was taken on Sunday 21 March
+    HEX_TENURE_VERSION = 2  # bump when the tenure-per-hex rules change, to rebuild the table
+    HEX_TENURE = PROCESSED / f"hex_tenure_v{HEX_TENURE_VERSION}.parquet"  # §2a's output: one row per hex
+    LA_TENURE = PROCESSED / f"la_tenure_v{HEX_TENURE_VERSION}.parquet"
+
 
 @app.cell(hide_code=True)
 def _():
@@ -94,7 +113,9 @@ def _():
 
     It is built up one analysis at a time. **§1** puts every home on a map, one pin per property, with its sale
     price where it has sold: the base that later analyses build on. **§1b** fills in a price for the homes that
-    haven't sold, from the sales around them, and maps actual and estimated prices together.
+    haven't sold, from the sales around them, and maps actual and estimated prices together. **§2** adds the homes
+    up over the 350 m hex grid used across Safer Streets, one subsection per measure: **§2a** is the tenure mix
+    (social rent, private rent, owner-occupied and other) of each hex.
 
     ## How the notebook is laid out
 
@@ -730,6 +751,231 @@ def _(check_button, imputed):
 
 @app.cell(hide_code=True)
 def _():
+    mo.md(rf"""
+    ---
+
+    # 2. Housing per hex
+
+    **What this does.** Adds up the homes of §1 over the **350 m hex grid** used across Safer Streets, so each hex
+    gets a short housing profile that sits beside its other features (land use, crime). Each subsection is one
+    measure. They cover all of England and Wales at once, whatever local authority §1 is showing, and each is saved
+    as one table with a row per hex (in `data/processed/`), ready for an app like the land-use hex explorer.
+
+    **The grid.** Flat-topped hexagons 350 m across (flat side to flat side) on British National Grid, on the
+    Metropolitan Police's alignment, exactly as in the `osm_land_use` notebook. A hex's ID, `"{{col}}_{{row}}"`, is the
+    same in both, so the tables join on it. A home belongs to the hex whose centre is nearest its OS Open UPRN
+    coordinate. Only hexes with at least **{HEX_MIN_HOMES} homes** are mapped (*residential* hexes); the tables keep
+    every hex. See *The hex grid* in the Reference.
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    ## 2a. Tenure mix
+
+    **What this does.** Estimates the share of each hex's homes that are **social rent**, **private rent**, and
+    **owner-occupied and other** (owned outright or with a mortgage, shared ownership, second homes, empty homes,
+    and the few who live rent-free).
+
+    **Why not just count the EPC tenures?** The EPC register misses homes that haven't been sold, let or built
+    since 2008. Most of those are owner-occupied homes that have stayed with the same owner, but some are social
+    homes whose tenants have been there since before 2008 (an EPC is only needed for a *new* let). So counting
+    the register's tenures overstates renting in settled suburbs and understates social renting on settled
+    estates (see the check table under the map).
+
+    **How it works.** Each home counts once, whatever its size: the aim is the mix of *households*, and a flat is
+    as much a household as a large house. (Weighting by rooms or floor area moved hexes a few points towards
+    owner-occupied, owners having more space per person, and barely changed how hexes rank.) Then the gaps in the
+    register are filled from **Census 2021** for each of its ~189,000 **output areas** (about 125 households
+    each):
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.Html("""
+    <div style="display:flex;flex-wrap:wrap;align-items:stretch;gap:6px;font-size:13px;line-height:1.4">
+      <div style="flex:1;min-width:140px;border:1px solid #999;border-radius:6px;padding:8px">
+        <b>1. EPC homes</b><br>every home in the register with its tenure (as in §1), counted in its output area and hex
+      </div>
+      <div style="align-self:center;font-size:20px;color:#888">→</div>
+      <div style="flex:1.3;min-width:170px;border:1px solid #999;border-radius:6px;padding:8px">
+        <b>2. The gap</b><br>Census 2021 households in the output area, minus the EPC homes with a known tenure there
+      </div>
+      <div style="align-self:center;font-size:20px;color:#888">→</div>
+      <div style="flex:1.3;min-width:170px;border:1px solid #999;border-radius:6px;padding:8px">
+        <b>3. Split the gap</b><br>between the tenures in proportion to how far each falls short of the Census count
+      </div>
+      <div style="align-self:center;font-size:20px;color:#888">→</div>
+      <div style="flex:1.2;min-width:150px;border:1px solid #999;border-radius:6px;padding:8px">
+        <b>4. Place the gap</b><br>across the output area's hexes, where its addresses without a known tenure are
+      </div>
+    </div>
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    For example, an output area with 120 Census households, 60 owner-occupied, 30 private rent and 30 social rent,
+    where the register has 40 owner-occupied, 35 private and 15 social homes: the gap is 120 − 90 = 30 homes.
+    Owner-occupied falls 20 short and social rent 15 (private rent has 5 *more* than the Census, so it falls none
+    short), so the 30 are split 20 : 15, about 17 owner-occupied and 13 social rent. Where the register already has
+    more homes than the Census (new estates since 2021), nothing is added and the register's homes stand.
+
+    The register's own homes keep their EPC tenure throughout, so the estimate is as current as the register where
+    it covers the housing, and falls back on the Census only for the homes it misses. New builds whose tenure is
+    only known as *rented, sector unknown* (see §1) are split between social and private rent in the ratio of the
+    output area's known rented homes.
+
+    **A second estimate, Census-anchored**, trusts the Census's mix instead of the register's. Each output area
+    gets exactly its Census households of each tenure, plus the homes first certified as new builds since Census
+    day (with their EPC tenure). The register is used only to *place* them among the output area's hexes: each
+    tenure goes where the calibrated estimate puts that tenure. So an output area's shares are the Census's
+    (updated for new builds), and only how they spread across hexes comes from the register. In the example above,
+    the anchored estimate is simply 60 / 30 / 30.
+
+    The two agree in most places (half the residential hexes differ by under a point; 1 in 10 by more than about
+    4). They part where the register and the Census disagree about homes both count, as in Tower Hamlets below.
+    Calibrated is the more current where the register is right; anchored is the safer bet where the register's
+    tenures look out of date or wrong, but it misses tenure changes since March 2021 in existing homes.
+
+    **How to use it.** Pick an area to draw (a local authority as of 2021, or everywhere, which is slower), what
+    to colour by, and which estimate: *Census-calibrated* (the method above), *Census-anchored*, or *EPC register
+    only* (the register's known tenures alone, for comparison). Click a hex for its numbers under all three. The table under the map checks the area's
+    totals against the Census. The method and its tests are under *Tenure per hex* in the Reference.
+
+    > **Read the shares as estimates.** The Census is from March 2021, and the gap is placed within an output area
+    > by where its addresses without an EPC are, which includes shops and offices as well as homes. Shares for a
+    > hex that is mostly filled in from the Census (see *Homes filled in from the Census*) are only as local as
+    > its output areas.
+    >
+    > **It fills in missing homes; it doesn't correct the register's tenures.** Where the register holds as many
+    > homes as the Census but with a different mix, nothing is filled in and the register's mix stands. Tower
+    > Hamlets is the clearest case: the register has about 123,000 homes with a known tenure against 120,000
+    > Census households, but 47% private rent and 23% social rent against the Census's 38% and 36%. Calibration
+    > lifts social rent only to about 28% there; the anchored estimate gives 34% (below the Census's 36% because
+    > of the private and owner-occupied homes built since). Why the register and the Census disagree (social
+    > homes recorded as private lets, certificates out of date, or private renters missed by a Census taken in
+    > lockdown) is still open, so compare the two estimates where it matters.
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(fetch_census_tenure, fetch_oa_boundaries, lookups, sales_lookup):
+    mo.stop(not lookups["homes"],
+            mo.callout(mo.md("§2a needs the EPC lookup (see *Load the data*)."), kind="warn"))
+    hex_tenure, la_tenure, _built = ensure_hex_tenure(
+        fetch_census_tenure(), fetch_oa_boundaries(), sales=sales_lookup["ready"])
+    _res = hex_tenure.filter(pl.col("residential"))
+    mo.callout(mo.md(
+        f"**Tenure per hex {'built' if _built else 'loaded'}**: {hex_tenure.height:,} hexes with homes, "
+        f"{_res.height:,} of them residential ({HEX_MIN_HOMES}+ homes), holding "
+        f"{_res['est_homes'].sum() / hex_tenure['est_homes'].sum():.0%} of the homes. Saved to "
+        f"`data/processed/{HEX_TENURE.name}`."
+        + ("" if sales_lookup["ready"] else
+           " The sales history lookup isn't ready, so new builds' tenure isn't inferred from their sales.")
+    ), kind="success" if sales_lookup["ready"] else "warn")
+    return hex_tenure, la_tenure
+
+
+@app.cell(hide_code=True)
+def _(HEX_COLOURS, HEX_ESTIMATES, hex_tenure):
+    _las = sorted(hex_tenure["la_name"].drop_nulls().unique().to_list())
+    t_area = mo.ui.dropdown(options=[ALL_EW, *_las],
+                            value="Tower Hamlets" if "Tower Hamlets" in _las else _las[0],
+                            label="Area", searchable=True)
+    t_colour = mo.ui.dropdown(options={k: k for k in HEX_COLOURS}, value="Social rent", label="Colour by")
+    t_estimate = mo.ui.radio(options={_v: _k for _k, _v in HEX_ESTIMATES.items()},
+                             value="Census-calibrated", label="Estimate", inline=True)
+    mo.vstack([t_area, mo.hstack([t_colour, t_estimate], justify="start", gap=2)])
+    return t_area, t_colour, t_estimate
+
+
+@app.cell(hide_code=True)
+def _(hex_tenure, la_tenure, t_area):
+    t_hexes = hex_tenure.filter(pl.col("residential")
+                                & ((pl.col("la_name") == t_area.value) | (t_area.value == ALL_EW)))
+
+    # The area's totals four ways: Census 2021 households, the register's known tenures, and the two estimates.
+    _rows = []
+    for _name in dict.fromkeys([t_area.value, ALL_EW]):
+        _r = la_tenure.filter(pl.col("la_name") == _name).row(0, named=True)
+        for _label, _p in (("Census 2021 households", "c"), ("EPC register only", "epc"),
+                           ("Census-calibrated estimate", "est"), ("Census-anchored estimate", "anc")):
+            _o, _pr, _s = _r[f"{_p}_owner"], _r[f"{_p}_private"], _r[f"{_p}_social"]
+            _n = max(_o + _pr + _s, 1)
+            _rows.append({"Area": "England & Wales" if _name == ALL_EW else _name, "Source": _label,
+                          "Homes": f"{_n:,.0f}", "Owner-occupied & other": f"{_o / _n:.0%}",
+                          "Private rent": f"{_pr / _n:.0%}", "Social rent": f"{_s / _n:.0%}"})
+    t_check = mo.vstack([
+        mo.md("**Check against the Census.** The area's homes and tenure shares from Census 2021, from the EPC "
+              "register's known tenures, and from the two estimates (each summed over the area's output areas). "
+              "*EPC register only* counts only homes with a known tenure, so its total is lower; the calibrated "
+              "total can be above the Census where homes have been built since 2021, or stand empty. The anchored "
+              "estimate is the Census plus homes first certified as new builds since, so it matches the Census "
+              "by design."),
+        mo.ui.table(pl.DataFrame(_rows), selection=None, pagination=False),
+    ])
+    return t_check, t_hexes
+
+
+@app.cell(hide_code=True)
+def _(
+    HEX_ESTIMATES,
+    hex_map,
+    hex_state,
+    hex_view,
+    t_area,
+    t_colour,
+    t_estimate,
+    t_hexes,
+):
+    _refit = hex_state.get("area") != t_area.value
+    hex_state["area"] = t_area.value
+    _legend = hex_map(hex_view, t_hexes, t_colour.value, t_estimate.value, refit=_refit)
+    _p = t_estimate.value  # column prefix: "est", "anc" or "epc"
+    _n = max(t_hexes["anc_homes" if _p == "anc" else "est_homes"].sum(), 1)
+    _sums = {_t: t_hexes[f"{_p}_{_t}"].sum() for _t in ("owner", "private", "social")}
+    _all = max(sum(_sums.values()), 1)
+    _known = t_hexes[["epc_owner", "epc_private", "epc_social"]].sum_horizontal().sum()
+    mo.vstack([
+        mo.hstack([
+            mo.stat(f"{t_hexes.height:,}", label="Residential hexes", caption=f"{HEX_MIN_HOMES}+ homes each"),
+            mo.stat(f"{_n:,.0f}", label="Homes in them (estimate)"),
+            mo.stat(" · ".join(f"{_sums[_t] / _all:.0%}" for _t in ("owner", "private", "social")),
+                    label="Owner & other · private · social",
+                    caption=HEX_ESTIMATES[_p]),
+            mo.stat(f"{1 - _known / max(t_hexes['est_homes'].sum(), 1):.0%}", label="Filled in from the Census",
+                    caption="of the calibrated estimate's homes"),
+        ], justify="start", gap=2),
+        _legend,
+    ])
+    return
+
+
+@app.cell(hide_code=True)
+def _(new_map):
+    # The §2a map, made once and updated in place (see *Drawing the map* for why).
+    hex_view = new_map([], height=700, view_state=MapViewState(longitude=-2.0, latitude=52.6, zoom=5.5))
+    hex_state = {"area": None}  # the area last drawn, to tell when to re-zoom
+    hex_view
+    return hex_state, hex_view
+
+
+@app.cell(hide_code=True)
+def _(t_check):
+    t_check
+    return
+
+
+@app.cell(hide_code=True)
+def _():
     mo.md(r"""
     ---
 
@@ -756,6 +1002,10 @@ def _():
     | Filling in prices for homes that haven't sold | `impute_prices` (the rules), `estimate_from_donors`, `price_frame` (tenure-mix bands), `social_shares`; settings `IMPUTE_*` and `SOCIAL_BANDS` in the setup block | §1b |
     | Checking the estimates | `check_imputation` | §1b |
     | Drawing the price map | `prices_map` | §1b |
+    | The hex grid | `hex_colrow`, `hex_polygons`; settings `HEX_*` in the setup block | §2 |
+    | Census tenure and output areas | `fetch_census_tenure`, `fetch_oa_boundaries`, `ensure_uprn_areas` | §2a |
+    | Tenure per hex | `ensure_hex_tenure` (the rules) | §2a |
+    | Drawing the hex map | `hex_map`, `HEX_COLOURS`, `HEX_ESTIMATES` | §2a |
     | Address lookup | (an interactive check of the matching) | checking |
     | Limitations and licences | | everything |
 
@@ -896,7 +1146,7 @@ def _():
         newest.touch()  # checked: still the latest, so don't check again for a while
         return newest
 
-    return fetch_hpi, fetch_os_product, fetch_price_paid
+    return download, fetch_hpi, fetch_os_product, fetch_price_paid
 
 
 @app.cell(hide_code=True)
@@ -3176,6 +3426,538 @@ def _():
     mo.md(r"""
     ---
 
+    ## The hex grid
+
+    §2 uses the same national hex grid as the `osm_land_use` notebook (its *Home Office hex grid* section), so hex
+    IDs match between the two. The grid comes from
+    [`safer_streets_core.spatial`](https://github.com/safer-streets/safer-streets-core/blob/main/src/safer_streets_core/spatial.py),
+    which reverse-engineered the Home Office's grids in `safer-streets-eda`:
+
+    - **Shape:** flat-topped hexagons on British National Grid (EPSG:27700), 350 m from flat side to flat side
+      (`HEX_H`), so the side is $s = 350/\sqrt{3}$ (`HEX_S`).
+    - **Alignment:** the Home Office's grids sit on one of three offsets by force. Like `osm_land_use`, we use the
+      Metropolitan Police's (offset A, `HEX_OFFSET`) for the whole country, so one hex ID means one place.
+
+    The hex at column `col` and row `row` is centred at
+
+    $$x = x_\text{off} + \tfrac{3}{2}s\cdot\text{col}, \qquad y = y_\text{off} + 350\cdot\text{row} + 175\,(\text{col} \bmod 2),$$
+
+    and its ID is `"{col}_{row}"` (our own label, not the Home Office's `hex_index`). `hex_colrow` finds the hex
+    containing each of an array of points by taking the nearest of the four candidate centres around it (the same
+    rule as `osm_land_use`'s `hex_at`, vectorised for millions of points). `hex_polygons` draws hexes from their
+    column and row.
+    """)
+    return
+
+
+@app.function(hide_code=True)
+def hex_colrow(x, y):
+    """Column and row (int arrays) of the hex containing each BNG point (arrays x, y): the nearest hex centre."""
+    x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
+    xoff, yoff = HEX_OFFSET
+    c0 = np.floor((x - xoff) / HEX_DX).astype(np.int64)
+    best = np.full(len(x), np.inf)
+    col, row = np.zeros(len(x), np.int64), np.zeros(len(x), np.int64)
+    for dc in range(-1, 3):  # the hex is in one of these four columns
+        c = c0 + dc
+        r = np.round((y - yoff - HEX_H / 2 * (c % 2)) / HEX_H).astype(np.int64)
+        d = (xoff + HEX_DX * c - x) ** 2 + (yoff + HEX_H * r + HEX_H / 2 * (c % 2) - y) ** 2
+        closer = d < best
+        best[closer], col[closer], row[closer] = d[closer], c[closer], r[closer]
+    return col, row
+
+
+@app.function(hide_code=True)
+def hex_polygons(col, row):
+    """Hexagon polygons (BNG, a GeoSeries) for arrays of hex columns and rows."""
+    col, row = np.asarray(col), np.asarray(row)
+    xoff, yoff = HEX_OFFSET
+    cx = xoff + HEX_DX * col
+    cy = yoff + HEX_H * row + HEX_H / 2 * (col % 2)
+    s, h = HEX_S, HEX_H / 2
+    corners = np.array([(s, 0), (s / 2, h), (-s / 2, h), (-s, 0), (-s / 2, -h), (s / 2, -h)])
+    centres = np.column_stack([cx, cy])
+    return gpd.GeoSeries(shapely.polygons(centres[:, None, :] + corners[None, :, :]), crs="EPSG:27700")
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    ---
+
+    ## Census tenure and output areas
+
+    §2a fills the gaps in the EPC register from Census 2021. Two downloads, each made once:
+
+    - `fetch_census_tenure`: the Census 2021 table **TS054, Tenure of household**, from
+      [Nomis](https://www.nomisweb.co.uk/sources/census_2021_bulk)'s bulk downloads (a 4 MB zip with a CSV per
+      level of geography; §2a reads the output-area one). Households are grouped into the three §2a tenures:
+      *social rent* = rents from the council or another social landlord; *private rent* = rents from a private
+      landlord or letting agency, or other private renting (e.g. from a relative or employer); *owner-occupied and
+      other* = owns outright, owns with a mortgage or loan, shared ownership, and lives rent free.
+    - `fetch_oa_boundaries`: the boundaries of the 188,880 **output areas** (December 2021, generalised and
+      clipped to the coastline, "BGC"), from the ONS's
+      [Open Geography Portal](https://geoportal.statistics.gov.uk/), paged from its feature service 2,000 at a
+      time (about 1½ minutes), with each output area's LSOA. The LSOA's name (e.g. *Tower Hamlets 001A*) gives
+      its local authority as of 2021, used for §2a's area picker and check.
+
+    `ensure_uprn_areas` then puts **every UPRN** in OS Open UPRN (about 38 million in England and Wales, homes or
+    not) into its output area and hex, once (about 1½ minutes), saved as `data/processed/uprn_oa_hex.parquet`.
+    A UPRN just outside every output area (the generalised boundaries cut a few corners off the coast and estuaries)
+    goes to the nearest within 200 m; UPRNs further out are in Scotland and are dropped. It is rebuilt when OS
+    Open UPRN is updated.
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(download):
+    def fetch_census_tenure():
+        """The Census 2021 TS054 (tenure) bulk zip, downloaded once."""
+        return download(CENSUS_TENURE_URL, CENSUS_DIR / "census2021-ts054.zip", "Census 2021 tenure (TS054)")
+
+
+    def fetch_oa_boundaries():
+        """Output area (2021) boundaries in BNG with OA21CD, LSOA21CD, LSOA21NM: a GeoParquet, downloaded once."""
+        dest = OA_DIR / "oa21_ew_bgc.parquet"
+        if dest.exists():
+            return dest
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        parts, page = [], 2000
+        with httpx.Client(timeout=120) as client:
+            n = client.get(OA_BOUNDARIES_URL, params={"where": "1=1", "returnCountOnly": "true", "f": "json"}
+                           ).json()["count"]
+            with mo.status.progress_bar(total=n, title="Downloading output area boundaries (ONS)") as bar:
+                for offset in range(0, n, page):
+                    r = client.get(OA_BOUNDARIES_URL, params={
+                        "where": "1=1", "outFields": "OA21CD,LSOA21CD,LSOA21NM", "outSR": 27700, "f": "geojson",
+                        "orderByFields": "FID", "resultOffset": offset, "resultRecordCount": page})
+                    r.raise_for_status()
+                    parts.append(gpd.GeoDataFrame.from_features(r.json()["features"]))
+                    bar.update(increment=len(parts[-1]))
+        # the features are in BNG (outSR above), whatever CRS GeoJSON assumes
+        oa = gpd.GeoDataFrame(pd.concat(parts, ignore_index=True)).set_crs(27700, allow_override=True)
+        assert oa["OA21CD"].is_unique and len(oa) == n, "output areas missing or repeated"
+        part = dest.with_suffix(".parquet.part")
+        oa[["OA21CD", "LSOA21CD", "LSOA21NM", "geometry"]].to_parquet(part)
+        part.replace(dest)
+        return dest
+
+    return fetch_census_tenure, fetch_oa_boundaries
+
+
+@app.function(hide_code=True)
+def ensure_uprn_areas(oa_path):
+    """Build UPRN_AREAS (uprn, col, row, oa) from OS Open UPRN and the output areas at `oa_path`, if missing or
+    older than either. See *Census tenure and output areas*."""
+    if UPRN_AREAS.exists() and UPRN_AREAS.stat().st_mtime > max(OS_UPRN_PARQUET.stat().st_mtime,
+                                                                 Path(oa_path).stat().st_mtime):
+        return UPRN_AREAS
+    oa = gpd.read_parquet(oa_path)
+    tree = shapely.STRtree(oa.geometry.values)
+    u = duckdb.sql(f"SELECT uprn, easting, northing FROM read_parquet('{OS_UPRN_PARQUET}')").fetchnumpy()
+    x, y = u["easting"].astype(float), u["northing"].astype(float)
+    idx = np.full(len(x), -1, dtype=np.int64)
+    xmin, ymin, xmax, ymax = oa.total_bounds
+    todo = np.flatnonzero((x >= xmin) & (x <= xmax) & (y >= ymin) & (y <= ymax))
+    step = 2_000_000
+    with mo.status.progress_bar(total=len(todo), title="Putting every UPRN in its output area (one-off)") as bar:
+        for i in range(0, len(todo), step):
+            chunk = todo[i:i + step]
+            a, b = tree.query(shapely.points(x[chunk], y[chunk]), predicate="within")
+            idx[chunk[a]] = b
+            bar.update(increment=len(chunk))
+    miss = todo[idx[todo] < 0]  # just off the generalised coastline (or in Scotland)
+    a, b = tree.query_nearest(shapely.points(x[miss], y[miss]), max_distance=200)
+    idx[miss[a]] = b
+    keep = idx >= 0
+    col, row = hex_colrow(x[keep], y[keep])
+    part = UPRN_AREAS.with_suffix(".parquet.part")
+    pl.DataFrame({"uprn": u["uprn"][keep], "col": col.astype(np.int32), "row": row.astype(np.int32),
+                  "oa": oa["OA21CD"].to_numpy()[idx[keep]]}).write_parquet(part, compression="zstd")
+    part.replace(UPRN_AREAS)
+    return UPRN_AREAS
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(rf"""
+    ---
+
+    ## Tenure per hex
+
+    `ensure_hex_tenure` builds §2a's two tables, saved in `data/processed/` and rebuilt when the EPC lookup,
+    the sales history lookup, the UPRN areas or the Census file is newer, or when `HEX_TENURE_VERSION` changes
+    (bump it after changing the rules). It takes under a minute.
+
+    1. **Every home and its tenure**: `epc_homes` for the whole of England and Wales (§1's rules, including
+       tenure inferred from sales for new builds), on a connection of its own. Each home (UPRN) is one of:
+       owner-occupied (O), private rent (P), social rent (S), rented sector unknown (R), or unknown (U).
+    2. **Located**: each home joined to its output area and hex (`ensure_uprn_areas`). Homes whose UPRN has no
+       coordinate in OS Open UPRN (a few thousand) are dropped.
+    3. **Rented, sector unknown, split**: in each output area R is shared between social and private rent in the
+       ratio of the area's known social and private homes, or of its Census renters if it has none, or half and
+       half. This gives the register's known tenures $k_O, k_P, k_S$ for the output area.
+    4. **The gap**: with Census households $c_O, c_P, c_S$ (total $c$), the output area is short of
+       $g = \max(c - k_O - k_P - k_S,\ 0)$ homes. Each tenure's shortfall is $d_t = \max(c_t - k_t,\ 0)$, and the gap
+       is split in proportion: $a_t = g \cdot d_t / \sum d$. Homes of unknown tenure (U) are in the gap, not
+       counted on their own.
+    5. **Placed in hexes**: each output area's $a_t$ is shared among the hexes it touches in proportion to its UPRNs
+       there **without a known tenure** (no EPC, or an EPC of unknown tenure), which is where the missing homes must
+       be, though it also counts shops, offices and other non-homes; if it has none, in proportion to its EPC homes.
+    6. **Per hex**: the register's homes plus the placed gap, `est_owner`, `est_private`, `est_social` (fractions of
+       a home, as the gap is shared out), and the register alone, `epc_owner`, `epc_private`, `epc_social` (with R
+       split by the hex's own known ratio).
+    7. **Census-anchored**: each output area's totals are its Census households plus the homes in the register
+       first certified as new builds on or after Census day (`CENSUS_DAY`), by their tenure (R split as in step
+       3): $T_t = c_t + n_t$. Each $T_t$ is shared among the output area's hexes in proportion to step 6's
+       calibrated homes of tenure $t$ there; if the output area has none of that tenure, in proportion to all its
+       calibrated homes; if none, by UPRNs. This gives `anc_owner`, `anc_private`, `anc_social`.
+
+    **`hex_tenure`** (one row per hex with any homes, `{HEX_TENURE.name}`):
+
+    | Column | What |
+    |---|---|
+    | `hex_id`, `col`, `row` | The hex (see *The hex grid*) |
+    | `la_name` | Local authority (2021) of the output area holding most of the hex's homes |
+    | `n_epc` | Homes in the EPC register in the hex (any tenure) |
+    | `n_epc_rented_unknown`, `n_epc_tenure_unknown` | Of those, rented sector unknown (R) and unknown (U) |
+    | `epc_owner`, `epc_private`, `epc_social` | The register's known tenures, R split by the hex's known ratio |
+    | `est_owner`, `est_private`, `est_social`, `est_homes` | Census-calibrated homes by tenure, and their total |
+    | `pct_owner`, `pct_private`, `pct_social` | Census-calibrated shares of `est_homes` |
+    | `epc_pct_owner`, `epc_pct_private`, `epc_pct_social` | Shares from the register alone |
+    | `pct_from_census` | Share of `est_homes` filled in from the Census (not in the register with a known tenure) |
+    | `anc_owner`, `anc_private`, `anc_social`, `anc_homes` | Census-anchored homes by tenure (step 7), and their total |
+    | `anc_pct_owner`, `anc_pct_private`, `anc_pct_social` | Census-anchored shares of `anc_homes` |
+    | `residential` | `est_homes` is at least {HEX_MIN_HOMES} |
+
+    **`la_tenure`** (`{LA_TENURE.name}`): for each local authority (2021) and for England and Wales, Census
+    households (`c_*`), the register's known tenures (`epc_*`, R split as in step 3), the calibrated estimate
+    (`est_*`) and the anchored one (`anc_*`), from its output areas. It feeds §2a's check table.
+
+    **Tests** (4 Dec 2026). Owner-occupied and other / private rent / social rent:
+
+    | Area | Census 2021 | EPC register only | Census-calibrated | Census-anchored |
+    |---|---|---|---|---|
+    | England & Wales | 62.7 / 20.3 / 17.1% | 57.9 / 23.3 / 18.8% | 61.6 / 21.2 / 17.2% | 62.2 / 20.7 / 17.1% |
+    | Tower Hamlets | 26.0 / 38.2 / 35.9% | 29.4 / 47.4 / 23.2% | 28.9 / 43.4 / 27.7% | 26.9 / 38.8 / 34.3% |
+    | Newham | 33.4 / 38.5 / 28.1% | 28.7 / 47.5 / 23.7% | 32.8 / 42.3 / 24.9% | 32.9 / 39.3 / 27.8% |
+    | Leeds | 57.8 / 21.8 / 20.4% | 51.9 / 25.7 / 22.4% | 56.5 / 23.2 / 20.4% | 57.3 / 22.4 / 20.3% |
+    | Wakefield | 63.4 / 14.9 / 21.7% | 55.2 / 15.6 / 29.3% | 61.6 / 14.8 / 23.6% | 63.4 / 14.9 / 21.6% |
+    | Bromley | 69.4 / 17.4 / 13.2% | 65.8 / 20.1 / 14.2% | 68.6 / 17.8 / 13.6% | 69.1 / 17.7 / 13.3% |
+
+    The calibrated estimate covers 25.7 million homes against 24.8 million Census households (homes built since
+    2021, and empty homes, are in the register but not the Census); the anchored one 25.7 million, the Census plus
+    0.9 million homes first certified as new builds since. About 2,000 Census households are in output areas with
+    no UPRN and are dropped from the anchored estimate. By construction it meets the Census wherever
+    the register under-covers, so it is not an independent check. Where it doesn't (Tower Hamlets, and Wakefield's
+    social rent running high) the register holds homes with a different tenure from the Census, which filling
+    gaps can't change (the anchored estimate is there for this). Leaving homes first certified as new builds after Census day out of the comparison (so a
+    new block can't hide an old estate's missing homes in the same output area) moved the shares of the seven
+    local authorities tested (those above, Cambridge, Newham, Manchester) by under half a point, so it isn't done.
+    Over residential hexes the anchored and calibrated shares differ by a median of 0.4 to 0.9 points (4 to 5
+    points at the 90th percentile) and rank hexes much the same (rank correlation 0.97 to 0.99).
+    Weighting homes by rooms or floor area instead of counting them was tested in Tower
+    Hamlets, inner Leeds and Bromley/Croydon: it moved hexes' shares a few points towards owner-occupied (5 to 9
+    points in the 10% of hexes that moved most) and ranked hexes almost identically (rank correlation 0.98 to
+    0.99).
+    """)
+    return
+
+
+@app.function(hide_code=True)
+def ensure_hex_tenure(census_zip, oa_path, sales=True):
+    """Build (or load) HEX_TENURE and LA_TENURE (see *Tenure per hex*). Returns (hex_tenure, la_tenure, built)."""
+    uprn_areas = ensure_uprn_areas(oa_path)
+    inputs = [EPC_LOOKUP, uprn_areas, Path(census_zip)] + ([SALES_LOOKUP] if sales and SALES_LOOKUP.exists() else [])
+    newest = max(p.stat().st_mtime for p in inputs)
+    if HEX_TENURE.exists() and LA_TENURE.exists() and HEX_TENURE.stat().st_mtime > newest:
+        return pl.read_parquet(HEX_TENURE), pl.read_parquet(LA_TENURE), False
+
+    with mo.status.spinner(title="Working out the tenure mix of every hex (about a minute)…"):
+        con = duckdb.connect()  # its own connection: epc_homes' temp tables mustn't clash with §1's
+        con.execute("SET memory_limit = '12GB'")
+        epc_homes(con, ALL_EW, available=True, sales=sales)
+
+        # Census 2021 tenure by output area, in the three §2a groups.
+        with zipfile.ZipFile(census_zip) as z:
+            cen = pl.read_csv(z.read("census2021-ts054-oa.csv"))
+        col = {c.removeprefix("Tenure of household: "): c for c in cen.columns}
+        census = cen.select(
+            pl.col("geography code").alias("oa"),
+            pl.col(col["Total: All households"]).alias("c_total"),
+            (pl.col(col["Owned"]) + pl.col(col["Shared ownership"]) + pl.col(col["Lives rent free"])).alias("c_owner"),
+            pl.col(col["Private rented"]).alias("c_private"),
+            pl.col(col["Social rented"]).alias("c_social"),
+        )
+        assert (census["c_owner"] + census["c_private"] + census["c_social"] == census["c_total"]).all()
+        con.register("census", census.to_arrow())
+        # Output area -> local authority (2021), from the LSOA name ("Tower Hamlets 001A").
+        oa_la = pl.from_pandas(pd.read_parquet(oa_path, columns=["OA21CD", "LSOA21NM"])).select(
+            pl.col("OA21CD").alias("oa"),
+            pl.col("LSOA21NM").str.replace(r"\s+\d{3}[A-Z]$", "").alias("la_name"))
+        con.register("oa_la", oa_la.to_arrow())
+
+        con.execute(f"""
+            CREATE TEMP TABLE homes AS
+            SELECT h.uprn, u.col, u.row, u.oa,
+                   CASE h.tenure WHEN 'Owner-occupied' THEN 'O' WHEN 'Private rent' THEN 'P'
+                                 WHEN 'Social rent' THEN 'S' WHEN 'Rented, sector unknown' THEN 'R'
+                                 ELSE 'U' END AS ten,
+                   -- first certified as a new build after Census day: not in the Census
+                   coalesce(h.first_reason = 'new build' AND h.first_epc >= DATE '{CENSUS_DAY}', false) AS post
+            FROM homes_epc h JOIN read_parquet('{uprn_areas}') u USING (uprn)
+        """)
+        # Steps 1-2: EPC homes by tenure in each output area x hex piece.
+        con.execute("""
+            CREATE TEMP TABLE piece AS
+            SELECT oa, col, row,
+                   count(*) FILTER (WHERE ten = 'O') AS e_o, count(*) FILTER (WHERE ten = 'P') AS e_p,
+                   count(*) FILTER (WHERE ten = 'S') AS e_s, count(*) FILTER (WHERE ten = 'R') AS e_r,
+                   count(*) FILTER (WHERE ten = 'U') AS e_u,
+                   count(*) FILTER (WHERE post AND ten = 'O') AS n_o, count(*) FILTER (WHERE post AND ten = 'P') AS n_p,
+                   count(*) FILTER (WHERE post AND ten = 'S') AS n_s, count(*) FILTER (WHERE post AND ten = 'R') AS n_r
+            FROM homes GROUP BY ALL
+        """)
+        # Steps 3-4: per output area, R split, the gap and how it divides between tenures.
+        con.execute("""
+            CREATE TEMP TABLE oa_gap AS
+            WITH e AS (SELECT oa, sum(e_o) AS e_o, sum(e_p) AS e_p, sum(e_s) AS e_s, sum(e_r) AS e_r,
+                              sum(n_o) AS n_o, sum(n_p) AS n_p, sum(n_s) AS n_s, sum(n_r) AS n_r
+                       FROM piece GROUP BY oa),
+            s AS (SELECT c.*, coalesce(e.e_o, 0) AS e_o, coalesce(e.e_p, 0) AS e_p, coalesce(e.e_s, 0) AS e_s,
+                         coalesce(e.e_r, 0) AS e_r, coalesce(e.n_o, 0) AS n_o, coalesce(e.n_p, 0) AS n_p,
+                         coalesce(e.n_s, 0) AS n_s, coalesce(e.n_r, 0) AS n_r,
+                         coalesce(e.e_s / nullif(e.e_s + e.e_p, 0), c.c_social / nullif(c.c_social + c.c_private, 0),
+                                  0.5) AS f_s
+                  FROM census c LEFT JOIN e USING (oa)),
+            k AS (SELECT *, e_o AS k_o, e_p + e_r * (1 - f_s) AS k_p, e_s + e_r * f_s AS k_s FROM s),
+            d AS (SELECT *, greatest(c_total - k_o - k_p - k_s, 0) AS gap,
+                         greatest(c_owner - k_o, 0) AS d_o, greatest(c_private - k_p, 0) AS d_p,
+                         greatest(c_social - k_s, 0) AS d_s FROM k)
+            SELECT oa, f_s, c_owner, c_private, c_social, k_o, k_p, k_s, gap,
+                   coalesce(gap * d_o / nullif(d_o + d_p + d_s, 0), 0) AS a_o,
+                   coalesce(gap * d_p / nullif(d_o + d_p + d_s, 0), 0) AS a_p,
+                   coalesce(gap * d_s / nullif(d_o + d_p + d_s, 0), 0) AS a_s,
+                   -- step 7's Census-anchored totals: Census households plus homes built since
+                   c_owner + n_o AS t_o, c_private + n_p + n_r * (1 - f_s) AS t_p, c_social + n_s + n_r * f_s AS t_s
+            FROM d
+        """)
+        # Step 5: each output area's gap shared among its hexes by UPRNs without a known tenure, else EPC homes.
+        con.execute(f"""
+            CREATE TEMP TABLE hex_gap AS
+            WITH cand AS (SELECT u.oa, u.col, u.row, count(*) AS n_cand
+                          FROM read_parquet('{uprn_areas}') u LEFT JOIN homes h USING (uprn)
+                          WHERE h.uprn IS NULL OR h.ten = 'U' GROUP BY ALL),
+            w AS (SELECT oa, col, row, coalesce(n_cand, 0) AS n_cand,
+                         coalesce(e_o + e_p + e_s + e_r + e_u, 0) AS n_epc
+                  FROM cand FULL JOIN piece USING (oa, col, row)),
+            w2 AS (SELECT *, sum(n_cand) OVER (PARTITION BY oa) AS oa_cand,
+                             sum(n_epc) OVER (PARTITION BY oa) AS oa_epc FROM w),
+            sh AS (SELECT oa, col, row, n_cand + n_epc AS n_uprns,
+                          CASE WHEN oa_cand > 0 THEN n_cand / oa_cand ELSE n_epc / nullif(oa_epc, 0) END AS share
+                   FROM w2)
+            SELECT sh.oa, col, row, n_uprns, share * a_o AS a_o, share * a_p AS a_p, share * a_s AS a_s
+            FROM sh JOIN oa_gap USING (oa)
+        """)
+        # Step 7: Census-anchored. Each output area's anchored totals shared among its pieces as the calibrated
+        # estimate places that tenure; failing that, as it places all homes; failing that, by UPRNs.
+        con.execute("""
+            CREATE TEMP TABLE piece_anc AS
+            WITH p AS (SELECT g.oa, g.col, g.row, g.n_uprns,
+                              coalesce(e.e_o, 0) + g.a_o AS m_o,
+                              coalesce(e.e_p, 0) + coalesce(e.e_r, 0) * (1 - o.f_s) + g.a_p AS m_p,
+                              coalesce(e.e_s, 0) + coalesce(e.e_r, 0) * o.f_s + g.a_s AS m_s
+                       FROM hex_gap g LEFT JOIN piece e USING (oa, col, row) JOIN oa_gap o USING (oa)),
+            q AS (SELECT *, sum(m_o) OVER w AS s_o, sum(m_p) OVER w AS s_p, sum(m_s) OVER w AS s_s,
+                            sum(m_o + m_p + m_s) OVER w AS s_m, sum(n_uprns) OVER w AS s_u
+                  FROM p WINDOW w AS (PARTITION BY oa))
+            SELECT q.oa, col, row,
+                   t_o * coalesce(m_o / nullif(s_o, 0), (m_o + m_p + m_s) / nullif(s_m, 0), n_uprns / nullif(s_u, 0))
+                       AS anc_o,
+                   t_p * coalesce(m_p / nullif(s_p, 0), (m_o + m_p + m_s) / nullif(s_m, 0), n_uprns / nullif(s_u, 0))
+                       AS anc_p,
+                   t_s * coalesce(m_s / nullif(s_s, 0), (m_o + m_p + m_s) / nullif(s_m, 0), n_uprns / nullif(s_u, 0))
+                       AS anc_s
+            FROM q JOIN oa_gap USING (oa)
+        """)
+        # Step 6: per hex.
+        tmp = HEX_TENURE.with_suffix(".parquet.part")
+        con.execute(f"""
+            COPY (
+            WITH e AS (SELECT p.col, p.row, sum(e_o) AS e_o, sum(e_p) AS e_p, sum(e_s) AS e_s, sum(e_r) AS e_r,
+                              sum(e_u) AS e_u, sum(e_r * g.f_s) AS r_social
+                       FROM piece p JOIN oa_gap g USING (oa) GROUP BY ALL),
+            a AS (SELECT col, row, sum(a_o) AS a_o, sum(a_p) AS a_p, sum(a_s) AS a_s,
+                         arg_max(la_name, a_o + a_p + a_s + n_uprns) AS la_name
+                  FROM hex_gap LEFT JOIN oa_la USING (oa) GROUP BY ALL),
+            j AS (SELECT coalesce(e.col, a.col) AS col, coalesce(e.row, a.row) AS row, a.la_name,
+                         coalesce(e_o, 0) AS e_o, coalesce(e_p, 0) AS e_p, coalesce(e_s, 0) AS e_s,
+                         coalesce(e_r, 0) AS e_r, coalesce(e_u, 0) AS e_u, coalesce(r_social, 0) AS r_social,
+                         coalesce(a_o, 0) AS a_o, coalesce(a_p, 0) AS a_p, coalesce(a_s, 0) AS a_s
+                  FROM e FULL JOIN a USING (col, row)),
+            n AS (SELECT col, row, sum(anc_o) AS anc_o, sum(anc_p) AS anc_p, sum(anc_s) AS anc_s
+                  FROM piece_anc GROUP BY ALL),
+            v AS (SELECT *,
+                         -- the register alone: R split by the hex's own known ratio
+                         coalesce(e_s / nullif(e_s + e_p, 0), 0.5) AS f_hex,
+                         e_o + a_o AS est_owner, e_p + e_r - r_social + a_p AS est_private,
+                         e_s + r_social + a_s AS est_social,
+                         coalesce(n.anc_o, 0) AS anc_owner, coalesce(n.anc_p, 0) AS anc_private,
+                         coalesce(n.anc_s, 0) AS anc_social,
+                         coalesce(n.anc_o + n.anc_p + n.anc_s, 0) AS anc_homes
+                  FROM j LEFT JOIN n USING (col, row))
+            SELECT col || '_' || row AS hex_id, col, row, la_name,
+                   (e_o + e_p + e_s + e_r + e_u)::INTEGER AS n_epc,
+                   e_r::INTEGER AS n_epc_rented_unknown, e_u::INTEGER AS n_epc_tenure_unknown,
+                   e_o::DOUBLE AS epc_owner, e_p + e_r * (1 - f_hex) AS epc_private, e_s + e_r * f_hex AS epc_social,
+                   est_owner, est_private, est_social, est_owner + est_private + est_social AS est_homes,
+                   est_owner / nullif(est_homes, 0) AS pct_owner, est_private / nullif(est_homes, 0) AS pct_private,
+                   est_social / nullif(est_homes, 0) AS pct_social,
+                   e_o / nullif(e_o + e_p + e_s + e_r, 0) AS epc_pct_owner,
+                   (e_p + e_r * (1 - f_hex)) / nullif(e_o + e_p + e_s + e_r, 0) AS epc_pct_private,
+                   (e_s + e_r * f_hex) / nullif(e_o + e_p + e_s + e_r, 0) AS epc_pct_social,
+                   1 - (e_o + e_p + e_s + e_r) / nullif(est_homes, 0) AS pct_from_census,
+                   anc_owner, anc_private, anc_social, anc_homes,
+                   anc_owner / nullif(anc_homes, 0) AS anc_pct_owner,
+                   anc_private / nullif(anc_homes, 0) AS anc_pct_private,
+                   anc_social / nullif(anc_homes, 0) AS anc_pct_social,
+                   est_homes >= {HEX_MIN_HOMES} AS residential
+            FROM v WHERE est_homes > 0 OR anc_homes > 0 OR e_o + e_p + e_s + e_r + e_u > 0
+            ORDER BY col, row
+            ) TO '{tmp}' (FORMAT parquet, COMPRESSION zstd)
+        """)
+        tmp.replace(HEX_TENURE)
+        tmp = LA_TENURE.with_suffix(".parquet.part")
+        con.execute(f"""
+            COPY (
+            WITH t AS (SELECT coalesce(la_name, '(unknown)') AS la_name, g.* FROM oa_gap g LEFT JOIN oa_la USING (oa))
+            SELECT coalesce(la_name, '{ALL_EW}') AS la_name,
+                   sum(c_owner) AS c_owner, sum(c_private) AS c_private, sum(c_social) AS c_social,
+                   sum(k_o) AS epc_owner, sum(k_p) AS epc_private, sum(k_s) AS epc_social,
+                   sum(k_o + a_o) AS est_owner, sum(k_p + a_p) AS est_private, sum(k_s + a_s) AS est_social,
+                   sum(t_o) AS anc_owner, sum(t_p) AS anc_private, sum(t_s) AS anc_social
+            FROM t GROUP BY ROLLUP (la_name) ORDER BY la_name NULLS FIRST
+            ) TO '{tmp}' (FORMAT parquet, COMPRESSION zstd)
+        """)
+        tmp.replace(LA_TENURE)
+        con.close()
+    return pl.read_parquet(HEX_TENURE), pl.read_parquet(LA_TENURE), True
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    ---
+
+    ## Drawing the hex map
+
+    `hex_map` draws §2a's residential hexes on its map (made once and updated in place, like §1's) and returns the
+    legend. *Colour by* (`HEX_COLOURS`) picks a share; *Estimate* (`HEX_ESTIMATES`) picks the Census-calibrated
+    (`pct_*`), Census-anchored (`anc_pct_*`) or register-only (`epc_pct_*`) column (the share filled in from the
+    Census exists only for the calibrated estimate, so it is shown whichever is picked). The colour scale runs from 0 to the 98th percentile of that share over
+    every residential hex in England and Wales, under all three estimates, so colours mean the same whichever area
+    or estimate is shown and they can be compared directly. The details box (on click) gives the hex's homes,
+    each share under all three estimates, and how many of its homes are in the register.
+    """)
+    return
+
+
+@app.cell(hide_code=True)
+def _(hex_tenure):
+    # Estimate: column prefix -> label.
+    HEX_ESTIMATES = {"est": "Census-calibrated", "anc": "Census-anchored", "epc": "EPC register only"}
+    # Colour by: label -> {estimate: column}; an estimate without a column of its own uses "est"'s.
+    HEX_COLOURS = {
+        "Social rent": {"est": "pct_social", "anc": "anc_pct_social", "epc": "epc_pct_social"},
+        "Private rent": {"est": "pct_private", "anc": "anc_pct_private", "epc": "epc_pct_private"},
+        "Owner-occupied & other": {"est": "pct_owner", "anc": "anc_pct_owner", "epc": "epc_pct_owner"},
+        "Homes filled in from the Census": {"est": "pct_from_census"},
+    }
+    # Fixed colour scales: 0 to the 98th percentile over every residential hex, all estimates.
+    _res = hex_tenure.filter(pl.col("residential"))
+    HEX_SCALES = {
+        k: float(np.nanpercentile(np.concatenate([_res[c].drop_nulls().to_numpy() for c in cols.values()]), 98))
+        for k, cols in HEX_COLOURS.items()
+    }
+    _ramp = np.array([[68, 1, 84], [65, 68, 135], [42, 120, 142], [34, 168, 132], [122, 209, 81], [253, 231, 37]],
+                     dtype=float)
+    _to_lonlat = Transformer.from_crs(27700, 4326, always_xy=True)
+
+
+    def hex_map(the_map, hexes, colour_by, estimate, refit=True):
+        """Draw the residential `hexes` (rows of `hex_tenure`) on `the_map`, coloured by `colour_by` (a key of
+        HEX_COLOURS) under `estimate` (a key of HEX_ESTIMATES), and return the legend. With `refit` the view fits
+        them."""
+        which = estimate if estimate in HEX_COLOURS[colour_by] else "est"
+        col = HEX_COLOURS[colour_by][which]
+        hi = max(HEX_SCALES[colour_by], 0.01)
+        vals = hexes[col].cast(pl.Float64).to_numpy() if hexes.height else np.array([])
+        has = np.isfinite(vals)
+        u = np.clip(np.nan_to_num(vals) / hi, 0, 1)
+        x = np.linspace(0, 1, len(_ramp))
+        colors = np.column_stack([*(np.interp(u, x, _ramp[:, k]) for k in range(3)), np.full(len(u), 190)])
+        colors[~has] = [175, 175, 175, 120]
+
+        def pct(c):
+            return pl.when(pl.col(c).is_not_null()).then((pl.col(c) * 100).round(0).cast(pl.Int64).cast(pl.String)
+                                                         + pl.lit("%")).otherwise(pl.lit("–"))
+
+        def three(t):
+            return (pct(f"pct_{t}") + pl.lit("  (anchored ") + pct(f"anc_pct_{t}")
+                    + pl.lit(", EPC register only ") + pct(f"epc_pct_{t}") + pl.lit(")"))
+
+        tbl = hexes.select(
+            pl.col("hex_id").alias("Hex"),
+            pl.col("la_name").fill_null("").alias("Local authority (2021)"),
+            (pl.col("est_homes").round(0).cast(pl.Int64).cast(pl.String) + pl.lit("  (anchored ")
+             + pl.col("anc_homes").round(0).cast(pl.Int64).cast(pl.String) + pl.lit(")")).alias("Homes (calibrated)"),
+            three("social").alias("Social rent (calibrated)"),
+            three("private").alias("Private rent (calibrated)"),
+            three("owner").alias("Owner-occupied & other (calibrated)"),
+            (pl.col("n_epc").cast(pl.String) + pl.lit(" homes, of which ")
+             + pl.col("n_epc_rented_unknown").cast(pl.String) + pl.lit(" rented sector unknown, ")
+             + pl.col("n_epc_tenure_unknown").cast(pl.String) + pl.lit(" tenure unknown")).alias("In the EPC register"),
+            (pct("pct_from_census") + pl.lit(" of the homes")).alias("Filled in from the Census"),
+        )
+        poly = hex_polygons(hexes["col"].to_numpy(), hexes["row"].to_numpy()).to_crs(4326)
+        gdf = gpd.GeoDataFrame(tbl.to_pandas(), geometry=poly.values, crs="EPSG:4326")
+        layer = PolygonLayer.from_geopandas(
+            gdf, get_fill_color=colors.astype(np.uint8), stroked=True, get_line_color=[255, 255, 255, 90],
+            # outlines in metres, so they fade out when zoomed out rather than covering the hexes
+            get_line_width=8, line_width_units="meters", line_width_min_pixels=0, pickable=True, auto_highlight=True, highlight_color=[255, 255, 255, 120],
+        )
+        the_map.layers = (layer,)
+        if refit and hexes.height:
+            xoff, yoff = HEX_OFFSET
+            hx = xoff + HEX_DX * hexes["col"].to_numpy()
+            hy = yoff + HEX_H * hexes["row"].to_numpy() + HEX_H / 2 * (hexes["col"].to_numpy() % 2)
+            lon, lat = _to_lonlat.transform(np.percentile(hx, [1, 99]), np.percentile(hy, [1, 99]))
+            lat_mid = (lat[0] + lat[1]) / 2
+            span = max(lon[1] - lon[0], (lat[1] - lat[0]) / np.cos(np.radians(lat_mid)), 0.01)
+            view = {"longitude": float((lon[0] + lon[1]) / 2), "latitude": float(lat_mid),
+                    "zoom": float(np.clip(np.log2(650 * 360 / (512 * span)) - 0.3, 3, 15))}
+            the_map.set_view_state(MapViewState(**view))
+            the_map.fly_to(**view, duration=800)
+
+        grad = ", ".join(f"rgb({int(r)},{int(g)},{int(b)})" for r, g, b in _ramp)
+        which = HEX_ESTIMATES[which]
+        return mo.md(f"""
+            <div style="max-width:420px">
+            <div style="height:12px;border-radius:3px;background:linear-gradient(to right,{grad})"></div>
+            <div style="display:flex;justify-content:space-between;font-size:0.85em">
+            <span>0%</span><span>{colour_by} ({which})</span><span>{hi:.0%} or more</span></div>
+            </div>
+            """)
+
+    return HEX_COLOURS, HEX_ESTIMATES, hex_map
+
+
+@app.cell(hide_code=True)
+def _():
+    mo.md(r"""
+    ---
+
     ## Address lookup
 
     A check on the matching. Type a postcode (and optionally part of an address) to see what the EPC lookup holds
@@ -3252,6 +4034,10 @@ def _():
       made for certificates before about 2012. New builds are mostly *unknown*. Tenure shares overstate renting;
       use them to compare areas.
     - **Student halls, HMOs and shared houses** can be one EPC for the whole building or one per room.
+    - **§2a's tenure mix leans on Census 2021 where the register is thin.** It is as of March 2021 there, and
+      filling in can't correct homes the register holds with a different tenure from the Census (Tower Hamlets'
+      social rent stays well below the Census). The Census-anchored estimate keeps the Census's mix instead, but
+      misses changes of tenure since March 2021. See §2a.
     - **Adjusted prices follow the local authority's index**, so faster or slower change within part of a local
       authority isn't captured, and a property that has been extended or renovated since its sale is adjusted as
       if it hadn't changed. The further back the sale, the rougher the estimate. The latest few months of the
@@ -3280,6 +4066,8 @@ def _():
     right 2026. This data is licensed under the Open Government Licence v3.0.* *Contains OS data © Crown copyright
     and database right 2026.* EPC data © Crown copyright, from the MHCLG EPC register. The UK House Price Index is
     published by HM Land Registry with the Office for National Statistics under the same Open Government Licence.
+    §2a uses Census 2021 data and output area boundaries: *Source: Office for National Statistics licensed under
+    the Open Government Licence v3.0.*
     """)
     return
 
